@@ -36,6 +36,29 @@ Verification is exact, so output quality is the same as without speculative deco
 - ≥ 48 GiB of free memory when the server starts. Stop other LLM servers first; the server refuses to start otherwise.
 - `sudo` rights, only if packages are missing or the GPU isn't set up for containers yet.
 
+## Dependencies
+
+Everything that's downloaded is pinned, so a re-run gets exactly the same bits. The host packages and the NVIDIA driver
+are **not** pinned, which makes them the likeliest cause when a reproduction fails. **[DEPENDENCIES.md](DEPENDENCIES.md)**
+lists every dependency with the exact version it was tested on, and commands to compare your machine with it.
+
+| Dependency | Source | Pinned to |
+| --- | --- | --- |
+| vLLM container image | Docker Hub `vllm/vllm-openai` | `cu135-nightly-3d7020db2…`, digest `sha256:20bfd4b1ecb0…` (in `setup.sh`) |
+| Model weights | Hugging Face [`trymirai/Qwen4-35B-A3B-S`](https://huggingface.co/trymirai/Qwen4-35B-A3B-S) | revision `02ae71c934cb` (`vllm` branch) |
+| `qwen4_s` vLLM plugin | wheel inside the model repo (`vllm/`) | `qwen4_s-0.1.0`, checked by sha256 |
+| DFlash2 drafter | Hugging Face [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | revision `cb9d9b218715` |
+| `hf` download CLI | PyPI `huggingface_hub`, run with `uvx` | `2.6.0` |
+| Host packages | `pacman` | **not pinned**: `podman`, `nvidia-container-toolkit`, `uv`, `curl`, `python` |
+| NVIDIA driver | your system | **not pinned, not installed by `setup.sh`**: tested with 620.73.04 |
+
+Inside the image: vLLM 0.35.0rc1.dev111, PyTorch 2.16.0 nightly (CUDA 13.5), Python 3.14. All of these are
+pre-release builds.
+
+**Tested on:** DGX Spark (GB10) with NVIDIA driver 620.73.04, Linux 7.3.6, Omarchy 4.6.0rc3, podman 6.2.1 (rootless),
+nvidia-container-toolkit 1.20.2. The image is built for CUDA 13.5, which needs a recent driver. The minimum version hasn't
+been tested. If the GPU check in step 6 fails and your driver is older than the one above, update it first.
+
 ## What `setup.sh` does
 
 Each step is skipped when it's already done, so re-running it is safe and fast.
