@@ -235,4 +235,8 @@ if [ "$START" = 1 ]; then
     sleep 3
   done
   printf '\r'; ok "server ready after $((SECONDS - start)) s"
+
+  step "Measuring single-stream decode speed"
+  python3 "$REPO_DIR/scripts/bench.py" --base-url "$URL" --model "$SERVED_NAME" | sed 's/^/    /' \
+    || warn "benchmark failed (the server is up, though)"
 fi
