@@ -204,3 +204,35 @@ if ! systemctl --user cat "$UNIT.service" >/dev/null 2>&1; then
   die "systemd did not generate $UNIT.service from $QUADLET_DIR/$UNIT.container (generator output above)"
 fi
 ok "installed $QUADLET_DIR/$UNIT.container (starts automatically at login)"
+
+# ---- 8. start ---------------------------------------------------------------------------------------------------
+URL="http://$(health_host):$PORT/v1"
+if [ "$START" = 1 ]; then
+  step "Starting the server (first start compiles kernels and CUDA graphs: a few minutes)"
+  if ! systemctl --user is-active --quiet "$UNIT.service"; then
+    if ss -ltnH "sport = :$PORT" | grep -q .; then
+      die "port $PORT is already in use (ss -ltnp 'sport = :$PORT'); stop that server or use --port"
+    fi
+    avail="$(awk '/^MemAvailable:/ { print int($2 / 1048576) }' /proc/meminfo)"
+    if [ "$avail" -lt 48 ]; then
+      warn "only ${avail} GiB of memory is available; the server needs 48 GiB. Running containers:"
+      podman ps --format '      {{.Names}}  ({{.Image}})'
+      die "free some memory (stop other LLM servers) and re-run"
+    fi
+  fi
+  show_log() { journalctl --user -u "$UNIT" -n 80 --no-pager >&2; }
+  start=$SECONDS
+  systemctl --user restart "$UNIT.service" || { show_log; die "$UNIT.service failed to start (log above)"; }
+  restarts0="$(systemctl --user show -p NRestarts --value "$UNIT.service")"
+  until curl -sf --max-time 2 "$URL/models" >/dev/null 2>&1; do
+    # Restart=on-failure turns a crash into an auto-restart loop rather than a "failed" state, so watch both.
+    if [ "$(systemctl --user show -p ActiveState --value "$UNIT.service")" = failed ] ||
+       [ "$(systemctl --user show -p NRestarts --value "$UNIT.service")" != "$restarts0" ]; then
+      show_log; die "$UNIT.service crashed while starting (log above)"
+    fi
+    [ $((SECONDS - start)) -lt 1200 ] || die "server not ready after 20 minutes: journalctl --user -u $UNIT -f"
+    printf '\r    waiting for %s ... %ds ' "$URL" $((SECONDS - start))
+    sleep 3
+  done
+  printf '\r'; ok "server ready after $((SECONDS - start)) s"
+fi
