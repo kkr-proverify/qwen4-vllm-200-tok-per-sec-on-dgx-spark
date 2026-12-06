@@ -8,6 +8,13 @@ git clone https://github.com/kkr-proverify/qwen4-vllm-200-tok-per-sec-on-dgx-spa
 ./setup.sh
 ```
 
+**With a coding agent:** clone the repository and tell the agent (Claude Code, Codex, Cursor and others):
+
+> Follow AGENTS.md in this repository to set up the server on this machine.
+
+[AGENTS.md](AGENTS.md) tells it what to check first, which `sudo` commands to hand to you, how to run and watch
+`setup.sh`, how to verify the speed, and what to report.
+
 You get [Qwen4-35B-A3B-S](https://huggingface.co/trymirai/Qwen4-35B-A3B-S) (a 35B mixture-of-experts model with 3B
 active, trellis-compressed to ~2.7 bits per weight) served by vLLM on `http://127.0.0.1:8000/v1`, with
 [DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) speculative decoding and kernels tuned for the GB10.
@@ -142,6 +149,7 @@ The service starts when you log in. To start it at boot without logging in, run 
 ```
 setup.sh                          the one-shot installer
 DEPENDENCIES.md                   every dependency and the exact version tested
+AGENTS.md                         step-by-step instructions for a coding agent (CLAUDE.md imports it)
 uninstall.sh
 quadlet/qwen4s-spark.container.in the systemd/podman service (vLLM flags live here)
 scripts/preflight.sh              refuses to start with < 48 GiB free memory
