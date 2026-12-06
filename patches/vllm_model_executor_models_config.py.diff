@@ -1,0 +1,27 @@
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the NVIDIA DGX Spark (GB10, SM121) by the dgx-spark-omarchy-qwen4s project; see patches/ for the changes.
+ import json
+ from typing import TYPE_CHECKING, Literal, TypeVar
+ 
+@@ -1638,12 +1639,15 @@
+         spec_config = vllm_config.speculative_config
+         if spec_config is not None and spec_config.method not in {
+             "mtp",
++            "dflash",
++            "dflash2",
++            "dspark",
+             "ngram",
+             "ngram_gpu",
+         }:
+             raise NotImplementedError(
+-                "Qwen4Exp speculative decoding supports only its native MTP "
+-                "checkpoint and linear n-gram proposers"
++                "Qwen4Exp speculative decoding supports native MTP, DFlash, "
++                "DFlash2, DSpark, and linear n-gram proposers"
+             )
+ 
+ 

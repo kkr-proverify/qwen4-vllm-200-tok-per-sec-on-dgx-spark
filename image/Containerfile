@@ -7,7 +7,11 @@ RUN pip install --no-deps /tmp/qwen4_s-0.1.0-py3-none-any.whl && python3 /tmp/pa
 # - zero-spill GB10-tuned moe_gemv_gate_up_p8 (W=4) & moe_gemv_down_p8 (W=2) + PAIR_TOKENS=128
 # - graph-capturable inline UVA ngram_int4_rows (eliminates CUDA graph breaks)
 # - FR-Spec 64K DraftTopHead (argmax for MTP + top-k for DFlash2)
+# - Qwen4Exp SupportsEagle3/EagleModelMixin zero-recompute aux hidden state taps for DFlash2
 COPY overlay/ /usr/local/lib/python3.14/dist-packages/
 RUN python3 -m py_compile \
     /usr/local/lib/python3.14/dist-packages/qwen4_s/ops.py \
-    /usr/local/lib/python3.14/dist-packages/qwen4_s/model.py
+    /usr/local/lib/python3.14/dist-packages/qwen4_s/model.py \
+    /usr/local/lib/python3.14/dist-packages/vllm/models/qwen4_exp/nvidia/model.py \
+    /usr/local/lib/python3.14/dist-packages/vllm/model_executor/models/config.py \
+    /usr/local/lib/python3.14/dist-packages/vllm/model_executor/models/qwen3_dflash2.py

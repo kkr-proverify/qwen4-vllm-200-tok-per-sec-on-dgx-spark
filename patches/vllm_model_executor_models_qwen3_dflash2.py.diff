@@ -1,0 +1,55 @@
+--- a/vllm/model_executor/models/qwen3_dflash2.py
++++ b/vllm/model_executor/models/qwen3_dflash2.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the NVIDIA DGX Spark (GB10, SM121) by the dgx-spark-omarchy-qwen4s project; see patches/ for the changes.
+ 
+ import torch
+ import torch.nn.functional as F
+@@ -563,10 +564,45 @@
+             scale=float(draft_config.get("output_multiplier", 1.0)),
+             soft_cap=softcap if softcap > 0 else None,
+         )
++        self._draft_topk_head_id: int | None = None
++
++    def _init_draft_topk_head(self, head_module) -> None:
++        trellis_id = getattr(head_module, "trellis", None)
++        if trellis_id is None:
++            return
++        from qwen4_s import ops
++
++        if ops.DRAFT_VOCAB_SIZE <= 0:
++            return
++        full_head = ops.LAYERS[trellis_id]
++        draft_head = ops.DraftTopHead(full_head, ops.DRAFT_VOCAB_SIZE)
++        self._draft_topk_head_id = ops.register(draft_head)
++        mode = "trellis" if draft_head.dense is not None else "levels"
++        print(
++            f"[qwen4_s] Initialized DFlash2 FR-Spec DraftTopKHead: vocab={draft_head.vocab_size} mode={mode}",
++            flush=True,
++        )
++
++    def __setattr__(self, name: str, value) -> None:
++        super().__setattr__(name, value)
++        if name == "lm_head" and hasattr(value, "trellis"):
++            self._init_draft_topk_head(value)
+ 
+     def compute_candidates(
+         self, hidden_states: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor]:
++        if (
++            self._draft_topk_head_id is not None
++            and self.candidate_logits_processor.scale == 1.0
++            and self.candidate_logits_processor.soft_cap is None
++        ):
++            from qwen4_s import ops
++
++            return ops.draft_topk_tokens_op(
++                hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous(),
++                self._draft_topk_head_id,
++                self.model.candidate_selector.top_k,
++            )
+         return self.candidate_logits_processor.get_top_k_tokens(
+             self.lm_head, hidden_states, self.model.candidate_selector.top_k
+         )
