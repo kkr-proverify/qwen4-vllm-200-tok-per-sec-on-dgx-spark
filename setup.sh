@@ -27,3 +27,53 @@ UNIT="qwen4s-spark"
 QUADLET_DIR="$HOME/.config/containers/systemd"
 LIBEXEC_DIR="$HOME/.local/libexec"
 SERVED_NAME="qwen4-35b-a3b-s"
+
+# ---- options ----------------------------------------------------------------------------------------------------
+PORT=8000 BIND=127.0.0.1 START=1 DOWNLOAD=1 REBUILD=0 YES=0
+usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; cat <<EOF
+
+Options:
+  --port N          host port for the OpenAI-compatible API (default 8000)
+  --bind ADDR       host address to bind (default 127.0.0.1; use 0.0.0.0 to expose on your LAN)
+  --no-start        install everything but don't start the service
+  --skip-download   don't contact Hugging Face (models must already be present)
+  --rebuild         rebuild the container image even if it is up to date
+  --yes, -y         don't ask for confirmation
+  --help, -h        show this help
+
+Set HF_TOKEN if your Hugging Face account needs a token for downloads.
+EOF
+}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --port) PORT="${2:?--port needs a value}"; shift ;;
+    --bind) BIND="${2:?--bind needs a value}"; shift ;;
+    --no-start) START=0 ;;
+    --skip-download) DOWNLOAD=0 ;;
+    --rebuild) REBUILD=1 ;;
+    -y|--yes) YES=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+[[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || { echo "invalid --port: $PORT" >&2; exit 2; }
+
+# ---- helpers ----------------------------------------------------------------------------------------------------
+if [ -t 1 ]; then B=$'\e[1m' G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' N=$'\e[0m'; else B='' G='' Y='' R='' N=''; fi
+STEP=0
+step() { STEP=$((STEP + 1)); printf '\n%s==> [%d] %s%s\n' "$B" "$STEP" "$*" "$N"; }
+ok()   { printf '    %s✓%s %s\n' "$G" "$N" "$*"; }
+info() { printf '    %s\n' "$*"; }
+warn() { printf '    %s!%s %s\n' "$Y" "$N" "$*"; }
+die()  { printf '\n%sERROR:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+confirm() {
+  [ "$YES" = 1 ] && return 0
+  [ -t 0 ] || die "$1 (re-run with --yes to continue anyway)"
+  read -r -p "    $1 Continue? [y/N] " a; [[ "$a" =~ ^[Yy] ]] || die "aborted"
+}
+have() { command -v "$1" >/dev/null 2>&1; }
+existing() { local d="$1"; while [ ! -e "$d" ]; do d="$(dirname "$d")"; done; echo "$d"; }
+free_gb() { df -Pk "$(existing "$1")" | awk 'NR==2 { print int($4 / 1048576) }'; }
+fs_of() { df -P "$(existing "$1")" | awk 'NR==2 { print $1 }'; }
+health_host() { if [ "$BIND" = 0.0.0.0 ] || [ "$BIND" = "::" ]; then echo 127.0.0.1; else echo "$BIND"; fi; }
