@@ -4,7 +4,7 @@ One script that turns an NVIDIA DGX Spark (GB10) running [Omarchy](https://omarc
 OpenAI-compatible LLM server:
 
 ```bash
-git clone https://github.com/metonymize-kripa/dgx-spark-omarchy-qwen4s.git && cd dgx-spark-omarchy-qwen4s
+git clone https://github.com/kkr-proverify/qwen4-vllm-200-tok-per-sec-on-dgx-spark.git && cd qwen4-vllm-200-tok-per-sec-on-dgx-spark
 ./setup.sh
 ```
 
