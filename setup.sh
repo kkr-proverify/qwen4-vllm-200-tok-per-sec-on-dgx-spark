@@ -126,3 +126,22 @@ else
     else warn "could not enable nvidia-cdi-refresh.path; after driver updates re-run this script"; fi
   fi
 fi
+
+# ---- 4. disk space ----------------------------------------------------------------------------------------------
+step "Checking disk space"
+need_models=0 need_image=0
+[ -f "$MODEL_DIR/trellis-head.safetensors" ] || need_models=$((need_models + 26))
+[ -f "$DRAFT_DIR/model.safetensors" ] || need_models=$((need_models + 1))
+if ! podman image exists "$IMAGE"; then
+  if podman image exists "$BASE_IMAGE"; then need_image=2; else need_image=35; fi
+fi
+GRAPHROOT="$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null || echo "$HOME/.local/share/containers/storage")"
+models_free="$(free_gb "$MODELS_DIR")" image_free="$(free_gb "$GRAPHROOT")"
+if [ "$(fs_of "$GRAPHROOT")" = "$(fs_of "$MODELS_DIR")" ]; then
+  # Same filesystem: both needs come out of the same free space.
+  [ "$models_free" -ge $((need_models + need_image)) ] || die "need ~$((need_models + need_image)) GB free in $HOME, have ${models_free} GB"
+else
+  [ "$models_free" -ge "$need_models" ] || die "need ~${need_models} GB free for models in $MODELS_DIR, have ${models_free} GB"
+  [ "$image_free" -ge "$need_image" ] || die "need ~${need_image} GB free for the image in $GRAPHROOT, have ${image_free} GB"
+fi
+ok "enough space (models need ~${need_models} GB more, image ~${need_image} GB more)"
