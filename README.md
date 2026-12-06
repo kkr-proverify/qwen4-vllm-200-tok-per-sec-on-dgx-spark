@@ -59,6 +59,23 @@ pre-release builds.
 nvidia-container-toolkit 1.20.2. The image is built for CUDA 13.5, which needs a recent driver. The minimum version hasn't
 been tested. If the GPU check in step 6 fails and your driver is older than the one above, update it first.
 
+## Known limitations and risks
+
+- **Only the GB10.** The kernels and settings target SM121. Other GPUs, even other Blackwell GPUs, aren't expected
+  to work.
+- **Tied to one nightly build.** `image/overlay/` replaces whole vLLM files from that exact build. If Docker Hub drops
+  the pinned digest, the build fails, and porting means reapplying `patches/` to a newer nightly by hand.
+- **One model server at a time.** It needs ≥ 48 GiB free and port 8000, and it starts at every login. Stop or disable
+  other LLM servers, or pick another `--port`.
+- **No authentication.** The API accepts any key. It's bound to `127.0.0.1` by default. `--bind 0.0.0.0` opens it to
+  your whole network.
+- **Thermal shutdowns** under sustained high-concurrency load have been seen on GB10 boxes (see the Thermal note).
+- **Changes to your system:** `setup.sh` may install packages, writes `/etc/cdi/nvidia.yaml` (both with `sudo`),
+  installs a systemd user unit, and uses ~55 GB of disk under `~/.cache` and the podman store.
+- **Licensing:** the DFlash2 drafter states no license, and the `qwen4_s` plugin is assumed to be Apache-2.0 because
+  it ships in an Apache-2.0 model repo (see Credits and license). Nothing from either is redistributed here except the
+  modified plugin files in `image/overlay/`.
+
 ## What `setup.sh` does
 
 Each step is skipped when it's already done, so re-running it is safe and fast.
@@ -170,3 +187,46 @@ The `qwen4_s` plugin wheel isn't in this repo. It ships with the model download 
   of an uncached file ran at a few MB/s on the GB10. Tensors are now copied into ordinary memory first
   (`image/patch_qwen4_s.py`).
 - Correct drafter embedding for the model's built-in MTP head, not used by default (`image/overlay/qwen4_s/model.py`).
+
+## Thermal note
+
+GB10 boxes have been seen to power off hard under sustained high-concurrency load, most likely a thermal shutdown.
+Normal interactive use is fine. For long batch jobs, keep concurrency at 4 or below and watch the headroom:
+
+```bash
+nvidia-smi --query-gpu=temperature.gpu.tlimit,clocks_event_reasons.hw_thermal_slowdown --format=csv -l 5
+```
+
+`temperature.gpu.tlimit` is degrees below the throttle limit. Back off when it gets into single digits.
+
+## Troubleshooting
+
+- **`nvidia.com/gpu=all` not found / unresolvable CDI device:** regenerate the spec with
+  `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`, especially after a driver update.
+- **Preflight refuses to start (MemAvailable below 48 GiB):** another model server or a big job is holding memory.
+  Check `podman ps` and `free -g`.
+- **Port already in use:** another server is on 8000. Stop it, or run `./setup.sh --port 8001`.
+- **Base image can't be pulled:** the vLLM image is a nightly pinned by digest, and old nightly digests can
+  eventually disappear from Docker Hub. The overlay files replace whole vLLM source files, so they're tied to that exact
+  build, and porting to a newer nightly means re-applying the changes. Please open an issue.
+- **`setrlimit` / memlock error when the container starts:** the service runs rootless podman with
+  `--ulimit memlock=-1`. If your setup refuses that, raise your user's memlock limit (for example
+  `DefaultLimitMEMLOCK=infinity` in a drop-in under `/etc/systemd/user.conf.d/`, then log in again), or remove
+  `--ulimit memlock=-1` from `~/.config/containers/systemd/qwen4s-spark.container` and run
+  `systemctl --user daemon-reload`.
+- **The server keeps restarting:** run `journalctl --user -u qwen4s-spark -n 200`.
+
+When opening an issue, please include the output of `nvidia-smi`, `podman --version`,
+`journalctl --user -u qwen4s-spark -n 200`, and `scripts/bench.py` if the server starts.
+
+## Credits and license
+
+- Model: [trymirai/Qwen4-35B-A3B-S](https://huggingface.co/trymirai/Qwen4-35B-A3B-S) (`vllm` branch), based on
+  Qwen/Qwen4-35B-A3B, Apache-2.0
+- Drafter: [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (no license stated on its model card; downloaded directly from Hugging Face, not redistributed here)
+- Serving: [vLLM](https://github.com/vllm-project/vllm), Apache-2.0
+
+This repository is Apache-2.0 (see `LICENSE`). The files in `image/overlay/` are modified versions of sources from
+vLLM (Apache-2.0) and the `qwen4_s` plugin. Each carries a notice saying it was modified, and `patches/` shows the
+changes. The plugin wheel has no license metadata of its own. It ships inside the model repository, whose license is
+Apache-2.0, and is treated as Apache-2.0 here on that basis.
