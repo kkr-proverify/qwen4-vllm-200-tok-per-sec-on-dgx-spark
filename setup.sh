@@ -240,3 +240,20 @@ if [ "$START" = 1 ]; then
   python3 "$REPO_DIR/scripts/bench.py" --base-url "$URL" --model "$SERVED_NAME" | sed 's/^/    /' \
     || warn "benchmark failed (the server is up, though)"
 fi
+
+# ---- done -------------------------------------------------------------------------------------------------------
+if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" != yes ]; then
+  printf '\n    Note: the service starts when you log in. To start it at boot without logging in: loginctl enable-linger\n'
+fi
+cat <<EOF
+
+${B}Done.${N} OpenAI-compatible API: ${B}$URL${N}  (model: $SERVED_NAME)
+
+  curl $URL/chat/completions -H 'Content-Type: application/json' \\
+    -d '{"model": "$SERVED_NAME", "messages": [{"role": "user", "content": "Hello!"}]}'
+
+  status/logs:  systemctl --user status $UNIT    journalctl --user -u $UNIT -f
+  stop/start:   systemctl --user stop $UNIT      systemctl --user start $UNIT
+  speed test:   $REPO_DIR/scripts/bench.py --base-url $URL
+  uninstall:    $REPO_DIR/uninstall.sh [--purge]
+EOF
