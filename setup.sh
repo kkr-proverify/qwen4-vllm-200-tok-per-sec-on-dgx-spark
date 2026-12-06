@@ -109,3 +109,20 @@ elif have pacman; then
 else
   die "missing packages (${missing[*]}) and no pacman: install them with your package manager and re-run"
 fi
+
+# ---- 3. GPU access for containers (CDI) -------------------------------------------------------------------------
+step "Making the GPU available to podman (CDI)"
+if nvidia-ctk cdi list 2>/dev/null | grep -qx 'nvidia.com/gpu=all'; then
+  ok "CDI device nvidia.com/gpu=all exists"
+else
+  info "sudo is needed to write the CDI spec to /etc/cdi/nvidia.yaml"
+  sudo mkdir -p /etc/cdi
+  sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml >/dev/null
+  nvidia-ctk cdi list 2>/dev/null | grep -qx 'nvidia.com/gpu=all' || die "CDI spec generation failed (see: sudo nvidia-ctk cdi generate)"
+  ok "generated /etc/cdi/nvidia.yaml"
+  if systemctl list-unit-files nvidia-cdi-refresh.path >/dev/null 2>&1; then
+    # Keeps the CDI spec current after driver updates.
+    if sudo systemctl enable --now nvidia-cdi-refresh.path >/dev/null 2>&1; then ok "enabled nvidia-cdi-refresh.path"
+    else warn "could not enable nvidia-cdi-refresh.path; after driver updates re-run this script"; fi
+  fi
+fi
