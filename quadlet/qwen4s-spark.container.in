@@ -1,0 +1,34 @@
+[Unit]
+Description=vLLM OpenAI server: Qwen4-35B-A3B-S + DFlash2 speculative decoding (DGX Spark / GB10)
+
+[Container]
+ContainerName=qwen4s-spark
+Image=localhost/qwen4s-spark:latest
+Pull=never
+AddDevice=nvidia.com/gpu=all
+PodmanArgs=--ipc=host --ulimit memlock=-1
+PublishPort=@BIND@:@PORT@:8000
+Volume=%h/.cache/huggingface:/root/.cache/huggingface
+Volume=%h/.cache/vllm:/root/.cache/vllm
+Volume=%h/.cache/triton:/root/.triton
+Volume=%h/.cache/flashinfer:/root/.cache/flashinfer
+# Graph capture is capped at 16 requests: 16 x 8 verify tokens (anchor + 7 drafts) = 128 = PAIR_TOKENS, so both the
+# target and the DFlash2 drafter run with full CUDA graphs. KV cache is fixed at 8 GiB (fp8, ~330k tokens).
+Exec=/root/.cache/huggingface/local/Qwen4-35B-A3B-S --served-model-name qwen4-35b-a3b-s --language-model-only --engram-config '{"cpu_offload": true}' --reasoning-parser qwen3 --tool-call-parser qwen3_coder --enable-auto-tool-choice --max-model-len 65536 --gpu-memory-utilization 0.45 --kv-cache-memory-bytes 8589934592 --kv-cache-dtype fp8 --attention-config.indexer_kv_dtype fp8 --async-scheduling --max-num-seqs 16 --compilation-config '{"max_prefill_cudagraph_capture_tokens": 64, "max_decode_cudagraph_capture_requests": 16}' --speculative-config '{"method": "dflash", "model": "/root/.cache/huggingface/local/Qwen4-35B-A3B-Dflash2", "num_speculative_tokens": 7, "kv_cache_dtype": "bfloat16", "quantization": "nvfp4_weight_only", "rejection_sample_method": "block"}'
+
+[Service]
+# Refuses to start with < 48 GiB MemAvailable (CPU and GPU share memory on the Spark).
+ExecStartPre=%h/.local/libexec/qwen4s-spark-preflight.sh
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=900
+# The user manager's default stop timeout can be very short and SIGKILL vLLM mid-shutdown.
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
+
+[Quadlet]
+# Loopback-style server: don't make podman wait for the system network-online.target, which is never reached on
+# Omarchy and adds a 90 s timeout to every start.
+DefaultDependencies=false

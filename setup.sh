@@ -192,3 +192,15 @@ step "Checking that containers can see the GPU"
 podman run --rm --device nvidia.com/gpu=all --entrypoint nvidia-smi "$IMAGE" -L | sed 's/^/    /' \
   || die "the container can't access the GPU: check 'nvidia-ctk cdi list' and the NVIDIA driver"
 ok "GPU visible inside the container"
+
+# ---- 7. systemd service -----------------------------------------------------------------------------------------
+step "Installing the $UNIT user service"
+mkdir -p "$QUADLET_DIR" "$LIBEXEC_DIR"
+install -m 755 "$REPO_DIR/scripts/preflight.sh" "$LIBEXEC_DIR/qwen4s-spark-preflight.sh"
+sed -e "s|@BIND@|$BIND|g" -e "s|@PORT@|$PORT|g" "$REPO_DIR/quadlet/qwen4s-spark.container.in" > "$QUADLET_DIR/$UNIT.container"
+systemctl --user daemon-reload
+if ! systemctl --user cat "$UNIT.service" >/dev/null 2>&1; then
+  /usr/lib/systemd/system-generators/podman-system-generator --user --dryrun 2>&1 | tail -20 >&2 || true
+  die "systemd did not generate $UNIT.service from $QUADLET_DIR/$UNIT.container (generator output above)"
+fi
+ok "installed $QUADLET_DIR/$UNIT.container (starts automatically at login)"
