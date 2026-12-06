@@ -145,3 +145,24 @@ else
   [ "$image_free" -ge "$need_image" ] || die "need ~${need_image} GB free for the image in $GRAPHROOT, have ${image_free} GB"
 fi
 ok "enough space (models need ~${need_models} GB more, image ~${need_image} GB more)"
+
+# ---- 5. models --------------------------------------------------------------------------------------------------
+step "Downloading the models (~25 GB the first time)"
+if [ "$DOWNLOAD" = 1 ]; then
+  mkdir -p "$MODELS_DIR"
+  # Progress bars go to stderr; stdout only repeats the target path.
+  hf_dl() { uvx --quiet --from "huggingface_hub==$HF_HUB_VERSION" hf download "$1" --revision "$2" --local-dir "$3" >/dev/null; }
+  info "$MODEL_REPO @ ${MODEL_REV:0:12} -> $MODEL_DIR"
+  hf_dl "$MODEL_REPO" "$MODEL_REV" "$MODEL_DIR"
+  info "$DRAFT_REPO @ ${DRAFT_REV:0:12} -> $DRAFT_DIR"
+  hf_dl "$DRAFT_REPO" "$DRAFT_REV" "$DRAFT_DIR"
+else
+  info "skipped (--skip-download)"
+fi
+for f in "$MODEL_DIR/config.json" "$MODEL_DIR/trellis.safetensors.index.json" "$MODEL_DIR/trellis-head.safetensors" \
+         "$MODEL_DIR/vllm/$WHEEL_NAME" "$DRAFT_DIR/config.json" "$DRAFT_DIR/model.safetensors"; do
+  [ -f "$f" ] || die "missing $f (re-run without --skip-download)"
+done
+echo "$WHEEL_SHA256  $MODEL_DIR/vllm/$WHEEL_NAME" | sha256sum --check --quiet - \
+  || die "$WHEEL_NAME does not match the pinned sha256: the model download is not the expected revision"
+ok "models present and verified"
