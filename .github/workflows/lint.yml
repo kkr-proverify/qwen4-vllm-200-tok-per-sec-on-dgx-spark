@@ -1,0 +1,17 @@
+name: lint
+on: [push, pull_request]
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck (advisory until the scripts are confirmed clean)
+        continue-on-error: true
+        run: shellcheck setup.sh uninstall.sh scripts/*.sh
+      - name: bash syntax
+        run: for f in setup.sh uninstall.sh scripts/*.sh; do bash -n "$f"; done
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: python syntax
+        run: python -m py_compile scripts/bench.py image/patch_qwen4_s.py $(find image/overlay -name '*.py')
