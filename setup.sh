@@ -95,3 +95,17 @@ if [ -r /etc/os-release ]; then
 fi
 MEM_GB="$(awk '/^MemTotal:/ { print int($2 / 1048576) }' /proc/meminfo)"
 [ "$MEM_GB" -ge 100 ] || warn "only ${MEM_GB} GiB of memory; the server needs ~48 GiB free"
+
+# ---- 2. packages ------------------------------------------------------------------------------------------------
+step "Installing missing packages"
+declare -A PKG_FOR=([podman]=podman [nvidia-ctk]=nvidia-container-toolkit [uv]=uv [curl]=curl [python3]=python)
+missing=()
+for cmd in podman nvidia-ctk uv curl python3; do have "$cmd" || missing+=("${PKG_FOR[$cmd]}"); done
+if [ ${#missing[@]} -eq 0 ]; then ok "podman, nvidia-container-toolkit, uv, curl and python are installed"
+elif have pacman; then
+  info "sudo is needed to install: ${missing[*]}"
+  sudo pacman -S --needed --noconfirm "${missing[@]}"
+  ok "installed ${missing[*]}"
+else
+  die "missing packages (${missing[*]}) and no pacman: install them with your package manager and re-run"
+fi
