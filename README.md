@@ -88,3 +88,85 @@ Options:
 | `--yes` | don't ask for confirmation |
 
 If your Hugging Face account needs a token, set `HF_TOKEN` first.
+
+## Using it
+
+Any OpenAI-compatible client works. Use base URL `http://127.0.0.1:8000/v1`, model `qwen4-35b-a3b-s`, and any API
+key.
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "qwen4-35b-a3b-s",
+  "messages": [{"role": "user", "content": "Write a haiku about unified memory."}]
+}'
+```
+
+- **Reasoning:** the model thinks before it answers. The thinking is returned separately in the `reasoning` field of
+  the message (qwen3 reasoning parser), and `content` holds only the answer.
+- **Tool calling:** OpenAI-style `tools` are supported (`qwen3_coder` parser, `tool_choice: "auto"`).
+- **Concurrency:** up to 16 parallel requests.
+
+## Operating
+
+```bash
+systemctl --user status qwen4s-spark      # state
+journalctl --user -u qwen4s-spark -f      # logs
+systemctl --user stop qwen4s-spark        # free the ~55 GB of memory it uses
+systemctl --user start qwen4s-spark
+scripts/bench.py                          # speed test
+./uninstall.sh                            # remove the service (keeps image + models)
+./uninstall.sh --purge                    # also delete the image and models
+```
+
+The service starts when you log in. To start it at boot without logging in, run `loginctl enable-linger`.
+
+## What's in here
+
+```
+setup.sh                          the one-shot installer
+DEPENDENCIES.md                   every dependency and the exact version tested
+uninstall.sh
+quadlet/qwen4s-spark.container.in the systemd/podman service (vLLM flags live here)
+scripts/preflight.sh              refuses to start with < 48 GiB free memory
+scripts/bench.py                  stdlib-only single-stream decode benchmark
+scripts/make-diffs.sh             regenerates patches/ from the base image and the plugin wheel
+image/Containerfile               pinned vLLM nightly + the qwen4_s plugin + the changes below
+image/patch_qwen4_s.py            load-speed fix applied to the plugin's package.py at build time
+image/overlay/                    modified plugin and vLLM source files copied over the image
+patches/                          unified diffs of image/overlay/ against the original files
+```
+
+`image/overlay/` replaces whole files, so `patches/` is where to read what actually changed. After editing the
+overlay, run `scripts/make-diffs.sh` to refresh it. To port to a newer vLLM nightly, apply the vLLM diffs to that
+nightly's files and resolve any conflicts.
+
+The `qwen4_s` plugin wheel isn't in this repo. It ships with the model download (`vllm/` folder of the model repo), and
+`setup.sh` checks its sha256 before building.
+
+### Changes relative to stock vLLM and the plugin
+
+**Serving setup:**
+
+- DFlash2 drafter (5 layers, weights quantized to NVFP4 at load) proposing 7 tokens per step, with block
+  verification.
+- CUDA graphs captured for up to 16 requests (16 × 8 verify tokens = 128, the MoE kernel's pair-token tile), so both
+  target and drafter run fully graph-captured.
+- fp8 KV cache, fixed at 8 GiB (~330k tokens).
+
+**GB10 (SM121) kernel work** (`image/overlay/`, all lossless):
+
+- Trellis-dense layers and `lm_head` decoded on the fly into INT8 Tensor Core MMA, bit-exact (~228 GB/s on `lm_head`,
+  close to the GB10's ~236 GB/s measured memory bandwidth).
+- MoE expert GEMV kernels retuned for 48 SMs with zero register spills.
+- The n-gram embedding lookup made CUDA-graph capturable, which removes graph breaks.
+- Reduced 64k-token draft vocabulary head (FR-Spec style) for the drafter.
+- SM121 CuTeDSL plans for the skinny GEMMs and hyper-connection mixes.
+- Auxiliary hidden-state taps that feed DFlash2 without recomputation.
+
+**Plugin fixes:**
+
+- Compatibility with vLLM 0.35. The plugin was built for 0.34 (`image/overlay/qwen4_s/model.py`).
+- **Startup went from 37 minutes to under 1 minute.** Copying tensors to the GPU straight from a safetensors mmap
+  of an uncached file ran at a few MB/s on the GB10. Tensors are now copied into ordinary memory first
+  (`image/patch_qwen4_s.py`).
+- Correct drafter embedding for the model's built-in MTP head, not used by default (`image/overlay/qwen4_s/model.py`).
