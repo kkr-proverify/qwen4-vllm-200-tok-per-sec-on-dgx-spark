@@ -187,3 +187,8 @@ else
   rm -rf "$CTX"; trap - EXIT
   ok "built $IMAGE ($HASH)"
 fi
+
+step "Checking that containers can see the GPU"
+podman run --rm --device nvidia.com/gpu=all --entrypoint nvidia-smi "$IMAGE" -L | sed 's/^/    /' \
+  || die "the container can't access the GPU: check 'nvidia-ctk cdi list' and the NVIDIA driver"
+ok "GPU visible inside the container"
