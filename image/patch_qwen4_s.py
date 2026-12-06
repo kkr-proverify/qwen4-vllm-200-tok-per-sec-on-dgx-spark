@@ -1,4 +1,8 @@
-"""Build-time fix to the qwen4_s 0.1.0 plugin: copy tensors out of the safetensors mmap before they go to the GPU."""
+"""Build-time fix to the qwen4_s 0.1.0 plugin for files that image/overlay/ does not replace.
+
+The plugin's model.py fixes (vLLM 0.35 compatibility and the MTP drafter embedding) live in image/overlay/qwen4_s/model.py,
+which is copied over the installed plugin after this script runs; see patches/qwen4_s_model.py.diff.
+"""
 import pathlib
 
 import qwen4_s

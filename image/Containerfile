@@ -1,4 +1,13 @@
 FROM docker.io/vllm/vllm-openai@sha256:20bfd4b1ecb07c671801cf648ab21bd54a169b478c53eaa43726db7d562cef7f
 COPY qwen4_s-0.1.0-py3-none-any.whl patch_qwen4_s.py /tmp/
-# wheel pins vllm==0.34.0; keep the image's vLLM nightly instead and patch the mmap load speed
+# wheel pins vllm==0.34.0; keep the image's vLLM nightly instead (0.35 fixes are in overlay/qwen4_s/model.py) and patch the mmap load speed
 RUN pip install --no-deps /tmp/qwen4_s-0.1.0-py3-none-any.whl && python3 /tmp/patch_qwen4_s.py && rm /tmp/*.whl /tmp/patch_qwen4_s.py
+# GB10 SM121 lossless decode optimizations:
+# - trellis_dense_mma (bit-exact on-the-fly trellis dense INT8 Tensor Core MMA, 228 GB/s on lm_head)
+# - zero-spill GB10-tuned moe_gemv_gate_up_p8 (W=4) & moe_gemv_down_p8 (W=2) + PAIR_TOKENS=128
+# - graph-capturable inline UVA ngram_int4_rows (eliminates CUDA graph breaks)
+# - FR-Spec 64K DraftTopHead (argmax for MTP + top-k for DFlash2)
+COPY overlay/ /usr/local/lib/python3.14/dist-packages/
+RUN python3 -m py_compile \
+    /usr/local/lib/python3.14/dist-packages/qwen4_s/ops.py \
+    /usr/local/lib/python3.14/dist-packages/qwen4_s/model.py

@@ -1,0 +1,116 @@
+--- a/qwen4_s/model.py
++++ b/qwen4_s/model.py
+@@ -1,3 +1,5 @@
++# SPDX-License-Identifier: Apache-2.0 (as distributed with trymirai/Qwen4-35B-A3B-S)
++# Modified for the NVIDIA DGX Spark (GB10, SM121) by the dgx-spark-omarchy-qwen4s project; see patches/ for the changes.
+ """Qwen4Exp model classes whose token embedding and output head are trellis matrices.
+ 
+ vLLM builds `embed_tokens` (VocabParallelEmbedding) and `lm_head` (ParallelLMHead) without a quantization config, so
+@@ -59,9 +61,13 @@
+ 
+ class NgramInt4Table(torch.nn.Module):
+     """vLLM's pinned-host n-gram table (Qwen4ExpPLEPinnedHostEmbedding) for an int4 table: the rows stay int4 in pinned
+-    host memory, and the side-stream lookup reads them through UVA and writes bf16 rows (so dequantize is a cast)."""
++    host memory, and the lookup reads them through UVA and writes bf16 rows (so dequantize is a cast).
+ 
+-    supports_prefetch = True
++    When ops.INLINE_NGRAM is True (default on unified-memory GB10), supports_prefetch is False and forward() runs
++    ngram_int4_rows inline on the current stream inside a graph-capturable custom op (no breakable_cudagraph split or
++    side-stream sync)."""
++
++    supports_prefetch = not ops.INLINE_NGRAM
+ 
+     def __init__(self, directory: Path, num_embeddings: int, embedding_dim: int, *, params_dtype, padding_size, prefix,
+                  embedding_method, num_ngram_heads: int, max_total_tokens: int, data_parallel_rank: int,
+@@ -75,11 +81,21 @@
+         self.weight = self.codes  # vLLM logs the table's dtype, device and pinning
+         self.codes_uva = get_accelerator_view_from_cpu_tensor(self.codes)
+         self.scales_uva = get_accelerator_view_from_cpu_tensor(self.scales)
+-        self.stream = torch.cuda.Stream(device=self.codes_uva.device)
+-        self.rows = torch.empty(max_total_tokens, num_ngram_heads, embedding_dim, dtype=torch.bfloat16,
+-                                device=self.codes_uva.device)
++        if ops.INLINE_NGRAM:
++            self._lookup_id = ops.register(ops.NgramLookup(self.codes_uva, self.scales_uva))
++            self.stream = None
++            self.rows = None
++        else:
++            self._lookup_id = None
++            self.stream = torch.cuda.Stream(device=self.codes_uva.device)
++            self.rows = torch.empty(max_total_tokens, num_ngram_heads, embedding_dim, dtype=torch.bfloat16,
++                                    device=self.codes_uva.device)
+         ops.compile_all()
+ 
++    def forward(self, ngram_ids: torch.Tensor) -> torch.Tensor:
++        assert self._lookup_id is not None
++        return ops.ngram_int4_op(ngram_ids, self._lookup_id)
++
+     @eager_break_during_capture
+     def start_prefetch(self, ngram_ids: torch.Tensor) -> None:
+         assert ngram_ids.dtype == torch.int64 and ngram_ids.is_contiguous()
+@@ -111,11 +127,16 @@
+         return
+     directory = Path(quant_config.package_dir, "ngram-int4")
+ 
+-    def device_table(*args, **kwargs):
+-        raise AssertionError("the int4 n-gram table needs --engram-config '{\"cpu_offload\": true}'")
++    class device_table(torch.nn.Module):
++        def __init__(self, *args, **kwargs):
++            raise AssertionError("the int4 n-gram table needs --engram-config '{\"cpu_offload\": true}'")
++
++    class BoundNgramInt4Table(NgramInt4Table):
++        def __init__(self, *args, **kwargs):
++            super().__init__(directory, *args, **kwargs)
+ 
+     original = qwen_ngram.Qwen4ExpPLEPinnedHostEmbedding, qwen_ngram.Qwen4ExpPLEDeviceEmbedding
+-    qwen_ngram.Qwen4ExpPLEPinnedHostEmbedding = lambda *args, **kwargs: NgramInt4Table(directory, *args, **kwargs)
++    qwen_ngram.Qwen4ExpPLEPinnedHostEmbedding = BoundNgramInt4Table
+     qwen_ngram.Qwen4ExpPLEDeviceEmbedding = device_table
+     try:
+         yield
+@@ -132,7 +153,8 @@
+         original_head = qwen_model.ParallelLMHead
+ 
+         def head(vocab: int, hidden: int, prefix: str = "", **kwargs):
+-            return original_head(vocab, hidden, quant_config=config, prefix=prefix, **kwargs)
++            kwargs["quant_config"] = config
++            return original_head(vocab, hidden, prefix=prefix, **kwargs)
+ 
+         trellis_index = json.load(open(Path(config.package_dir, "trellis.safetensors.index.json")))["weight_map"]
+         original_embedding = qwen_model.VocabParallelEmbedding  # a bf16 embedding ships in the dense part
+@@ -147,7 +169,35 @@
+     def __init__(self, *, vllm_config, prefix: str = "") -> None:
+         if not isinstance(vllm_config.quant_config, Qwen4SConfig):
+             super().__init__(vllm_config=vllm_config, prefix=prefix)
++            self._draft_top_head_id: int | None = None
+             return
+-        with trellis_vocabulary(qwen_mtp, vllm_config.quant_config, lambda *args, **kwargs: SharedPlaceholder(),
++        trellis_index = json.load(open(Path(vllm_config.quant_config.package_dir, "trellis.safetensors.index.json")))["weight_map"]
++        drafter_embedding = (lambda *args, **kwargs: SharedPlaceholder()) if f"{EMBEDDING}.trellis" in trellis_index else qwen_mtp.VocabParallelEmbedding
++        with trellis_vocabulary(qwen_mtp, vllm_config.quant_config, drafter_embedding,
+                                 lambda *args, **kwargs: SharedPlaceholder()):
+             super().__init__(vllm_config=vllm_config, prefix=prefix)
++        self._draft_top_head_id = None
++
++    def _init_draft_top_head(self, head_module) -> None:
++        trellis_id = getattr(head_module, "trellis", None)
++        if trellis_id is None:
++            return
++        full_head = ops.LAYERS[trellis_id]
++        draft_head = ops.DraftTopHead(full_head, ops.DRAFT_VOCAB_SIZE)
++        self._draft_top_head_id = ops.register(draft_head)
++        mode = "trellis" if draft_head.dense is not None else "levels"
++        eff_vocab = draft_head.vocab_size if draft_head.vocab_ids is not None else full_head.matrix.rows
++        print(f"[qwen4_s] Initialized FR-Spec DraftTopHead: vocab={eff_vocab} mode={mode} split_ctas={ops.SPLIT_CTAS}",
++              flush=True)
++
++    def __setattr__(self, name: str, value) -> None:
++        super().__setattr__(name, value)
++        if name == "lm_head" and hasattr(value, "trellis"):
++            self._init_draft_top_head(value)
++
++    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        if self._draft_top_head_id is None:
++            self._init_draft_top_head(self.lm_head)
++        assert self._draft_top_head_id is not None, "Qwen4SMTP.get_top_tokens requires target trellis lm_head"
++        return ops.draft_top_tokens_op(hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous(),
++                                       self._draft_top_head_id)

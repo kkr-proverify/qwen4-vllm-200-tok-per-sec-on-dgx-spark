@@ -1,0 +1,358 @@
+--- a/qwen4_s/ops.py
++++ b/qwen4_s/ops.py
+@@ -1,3 +1,5 @@
++# SPDX-License-Identifier: Apache-2.0 (as distributed with trymirai/Qwen4-35B-A3B-S)
++# Modified for the NVIDIA DGX Spark (GB10, SM121) by the dgx-spark-omarchy-qwen4s project; see patches/ for the changes.
+ """Qwen4 S trellis layers on CUDA: runtime-compiled kernels (kernels.cu) behind torch custom ops.
+ 
+ A stored matrix (FORMAT.md) is moved to the GPU once, re-laid out as interleaved big-endian words (kernels.cu). Per call
+@@ -14,6 +16,7 @@
+ batch.
+ """
+ 
++import os
+ from dataclasses import dataclass
+ from functools import cache
+ from pathlib import Path
+@@ -25,9 +28,13 @@
+ 
+ SOURCE = (Path(__file__).parent / "kernels.cu").read_text()
+ LEVELS_TOKENS = 8  # cuBLAS int8 GEMM needs 2 tokens > 16 rows; levels_mma takes up to 8 tokens (N = 8)
+-PAIR_TOKENS = 64  # every CUDA-graph batch (max_cudagraph_capture_size 64) stays on this sync-free path
++PAIR_TOKENS = 128  # 128 * topk(8) = 1024, fits moe_route's 1024-thread CTA and covers DFlash2 CUDA-graph captures
+ TRANSFORM_THREADS = {2048: 128, 4096: 256, 512: 32}  # kernels.cu TRANSFORM(..., WARPS): 32 WARPS
+-SPLIT_CTAS = 296  # levels_gemv / levels_mma split a matrix's columns until it has about this many CTAs (2 per B200 SM)
++SPLIT_CTAS = int(os.environ.get("QWEN4S_SPLIT_CTAS", "96"))  # tuned for GB10's 48 SMs (2 CTAs/SM)
++TRELLIS_DENSE = os.environ.get("QWEN4S_TRELLIS_DENSE", "1") == "1"  # on-the-fly trellis decode for tokens <= 8
++INLINE_NGRAM = os.environ.get("QWEN4S_INLINE_NGRAM", "1") == "1"  # graph-capturable inline UVA n-gram lookup
++DRAFT_VOCAB_SIZE = int(os.environ.get("QWEN4S_DRAFT_VOCAB_SIZE", "65536"))  # FR-Spec draft vocab size (0 = full)
++HC_INT8 = os.environ.get("QWEN4S_HC_INT8", "0") == "1"  # quality-gated per-row W8A16 HC projections (default OFF)
+ 
+ 
+ @cache
+@@ -46,9 +53,13 @@
+     names = [f"{kind}_{n}" for kind in ("transform", "rotate") for n in TRANSFORM_THREADS]
+     names += ["act_transform_512", "act_rotate_512", "moe_route", "moe_combine", "levels", "expert_dequant", "embed_rows",
+               "decode_rows", "ngram_int4_rows"]
+-    names += [f"moe_gemv_{site}_{pairs}" for site in ("gate_up", "down") for pairs in ("p1", "p4")]
++    names += [f"moe_gemv_{site}_{pairs}" for site in ("gate_up", "down") for pairs in ("p1", "p4", "p8")]
+     names += [f"prefill_output_{out}" for out in ("bf16", "f32")]
+     names += [f"{kind}_{out}" for kind in ("levels_gemv", "levels_mma") for out in ("bf16", "f32")]
++    names += [f"trellis_dense_{out}_m{m}" for out in ("bf16", "f32") for m in (1, 2, 3, 4, 8)]
++    names += [f"trellis_dense_mma_{out}" for out in ("bf16", "f32")]
++    names += [f"hc_down_silu_int8_m{m}" for m in (1, 2, 3, 4, 8)]
++    names += ["hc_up_gate_mix_int8_mma"]
+     for name in names:
+         kernel(name)
+ 
+@@ -189,15 +200,52 @@
+     return out
+ 
+ 
++class TrellisDense:
++    """A stored dense matrix (E = 1) kept in compressed trellis words for on-the-fly decode (tokens <= 8)."""
++
++    def __init__(self, stored: Stored) -> None:
++        assert len(stored.bits) == 1 and stored.rows % 32 == 0 and stored.cols % 64 == 0
++        self.stored = stored
++        self.rows, self.cols = stored.rows, stored.cols
++        self.bits = stored.bits[0]
++        self.scales = stored.scales[0].contiguous()
++        chunks = self.cols // 64
++        self.split = max(1, min(-(-SPLIT_CTAS // (self.rows // 32)), max(1, chunks // 8)))
++        used = self.split > 1
++        dev = stored.words.device
++        self.acc = torch.zeros(LEVELS_TOKENS, 2, self.rows * used, dtype=torch.int32, device=dev)
++        self.counter = torch.zeros(self.rows // 32 * used, dtype=torch.int32, device=dev)
++
++
++def trellis_matmul(x: torch.Tensor, rotate: Rotation, dense: TrellisDense, dtype: torch.dtype) -> torch.Tensor:
++    """[tokens, dense.rows] (bf16 or float32) computed directly from compressed trellis words (1 <= tokens <= 8)."""
++    tokens = x.shape[0]
++    suffix = {torch.bfloat16: "bf16", torch.float32: "f32"}[dtype]
++    out = torch.empty(tokens, dense.rows, dtype=dtype, device=x.device)
++    q, stats = rotate.quantize(x)
++    kname = f"trellis_dense_{suffix}_m1" if tokens == 1 else f"trellis_dense_mma_{suffix}"
++    kernel(kname)(
++        grid=(dense.rows // 32, dense.split, 1),
++        block=(256, 1, 1),
++        args=[dense.stored.words, dense.bits, dense.cols, dense.scales, q, tokens, stats, out, dense.acc,
++              dense.counter],
++    )
++    return out
++
++
+ class Linear:
+     """vLLM's fused linear: the stored matrices of its row blocks, stacked (they share one input)."""
+ 
+     def __init__(self, package: Package, names: list[str], device: torch.device) -> None:
+-        self.matrix = Resident.decode(Stored.stack([Stored.load(package.matrix(name), device) for name in names]))
++        stored = Stored.stack([Stored.load(package.matrix(name), device) for name in names])
++        self.matrix = Resident.decode(stored)
++        self.dense = TrellisDense(stored) if TRELLIS_DENSE else None
+         self.rotation = rotation(package, self.matrix.cols, device)
+         self.out_features = self.matrix.rows
+ 
+     def __call__(self, x: torch.Tensor) -> torch.Tensor:
++        if self.dense is not None and 1 <= x.shape[0] <= LEVELS_TOKENS:
++            return trellis_matmul(x, self.rotation, self.dense, torch.bfloat16)
+         return matmul(x, self.rotation, self.matrix, torch.bfloat16)
+ 
+ 
+@@ -205,13 +253,164 @@
+     """lm_head: float32 logits (the MTP drafter shares it)."""
+ 
+     def __init__(self, package: Package, name: str, device: torch.device) -> None:
+-        self.matrix = Resident.decode(Stored.load(package.matrix(name), device))
++        stored = Stored.load(package.matrix(name), device)
++        self.matrix = Resident.decode(stored)
++        self.dense = TrellisDense(stored) if TRELLIS_DENSE else None
+         self.rotation = rotation(package, self.matrix.cols, device)
+ 
+     def __call__(self, x: torch.Tensor) -> torch.Tensor:
++        if self.dense is not None and 1 <= x.shape[0] <= LEVELS_TOKENS:
++            return trellis_matmul(x, self.rotation, self.dense, torch.float32)
+         return matmul(x, self.rotation, self.matrix, torch.float32)
+ 
+ 
++class DraftTopHead:
++    """FR-Spec reduced-vocabulary draft head returning mapped argmax token IDs (int64) in full vocab space.
++
++    Selects the first (vocab_size - 64) BPE tokens [0 .. vocab_size-64) plus the 32-aligned special-token block
++    [248032 .. 248096) covering all 33 Qwen4 special tokens (<|im_end|>, <think>, </think>, <tool_call>, etc.).
++    """
++
++    SPECIAL_START = 248032  # 7751 * 32; covers all added_tokens 248044..248076
++    SPECIAL_END = 248096    # 7753 * 32 (64 rows)
++
++    def __init__(self, full_head: Head, vocab_size: int) -> None:
++        self.full_head = full_head
++        self.vocab_size = vocab_size
++        if vocab_size <= 0 or vocab_size >= full_head.matrix.rows:
++            self.vocab_ids = None
++            self.matrix = None
++            self.dense = None
++            self.rotation = full_head.rotation
++            return
++        assert vocab_size % 32 == 0 and vocab_size >= 128 and vocab_size <= self.SPECIAL_START + 64, vocab_size
++        prefix_rows = vocab_size - (self.SPECIAL_END - self.SPECIAL_START)
++        dev = full_head.matrix.levels.device
++        self.vocab_ids = torch.cat([
++            torch.arange(0, prefix_rows, dtype=torch.int64, device=dev),
++            torch.arange(self.SPECIAL_START, self.SPECIAL_END, dtype=torch.int64, device=dev),
++        ])
++        sub_levels = torch.cat([
++            full_head.matrix.levels[:prefix_rows],
++            full_head.matrix.levels[self.SPECIAL_START : self.SPECIAL_END],
++        ], dim=0).contiguous()
++        sub_scales = torch.cat([
++            full_head.matrix.scales[:prefix_rows],
++            full_head.matrix.scales[self.SPECIAL_START : self.SPECIAL_END],
++        ], dim=0).contiguous()
++        self.matrix = Resident(sub_levels, sub_scales)
++        self.rotation = full_head.rotation
++        if full_head.dense is not None:
++            s = full_head.dense.stored
++            w_group = row_words(s.cols, s.bits[0]) * 32
++            g_pre = prefix_rows // 32
++            g_sp0 = self.SPECIAL_START // 32
++            g_sp1 = self.SPECIAL_END // 32
++            sub_words = torch.cat([
++                s.words[: g_pre * w_group],
++                s.words[g_sp0 * w_group : g_sp1 * w_group],
++                torch.zeros(32, dtype=torch.int32, device=dev),
++            ])
++            sub_stored = Stored(vocab_size, s.cols, s.bits, sub_words, s.word_offset, s.bits_gpu,
++                                sub_scales.unsqueeze(0))
++            self.dense = TrellisDense(sub_stored)
++        else:
++            self.dense = None
++
++    def __call__(self, x: torch.Tensor) -> torch.Tensor:
++        from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
++
++        if self.vocab_ids is None:
++            return greedy_argmax(self.full_head(x))
++        if self.dense is not None and 1 <= x.shape[0] <= LEVELS_TOKENS:
++            logits = trellis_matmul(x, self.rotation, self.dense, torch.float32)
++        else:
++            logits = matmul(x, self.rotation, self.matrix, torch.float32)
++        idx = greedy_argmax(logits)
++        return self.vocab_ids.index_select(0, idx)
++
++
++    def topk(self, x: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
++        """Return (global_ids [T, k] int64, values [T, k] float32) for DFlash2 candidate selection."""
++        if self.vocab_ids is None:
++            logits = self.full_head(x)
++            vals, ids = torch.topk(logits, k, dim=-1)
++            return ids.to(torch.int64), vals.float()
++        if self.dense is not None and 1 <= x.shape[0] <= LEVELS_TOKENS:
++            logits = trellis_matmul(x, self.rotation, self.dense, torch.float32)
++        else:
++            logits = matmul(x, self.rotation, self.matrix, torch.float32)
++        vals, local_ids = torch.topk(logits, k, dim=-1)
++        global_ids = self.vocab_ids.index_select(0, local_ids.reshape(-1)).view_as(local_ids)
++        return global_ids, vals.float()
++
++
++class HCInt8Down:
++    """Per-row symmetric W8A16 HC down (+ optional inject) projection with fused SiLU."""
++
++    def __init__(self, weight: torch.Tensor, rank: int, hc_count: int, use_combine: bool) -> None:
++        self.rank = rank
++        self.hc_count = hc_count
++        self.use_combine = use_combine
++        self.n_rows = rank + hc_count if use_combine else rank
++        self.cols = weight.shape[1]
++        w = weight[: self.n_rows].float()
++        max_abs = w.abs().amax(dim=-1).clamp(min=1e-8)
++        self.scales = (max_abs / 127.0).contiguous()
++        self.w_q = (w / self.scales[:, None]).round().clamp(-127, 127).to(torch.int8).contiguous()
++
++    def __call__(self, xn: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++        tokens = xn.shape[0]
++        tag = f"m{tokens}" if tokens <= 4 else "m8"
++        out_low = torch.empty(tokens, self.rank, dtype=torch.bfloat16, device=xn.device)
++        out_inj = torch.empty(tokens, self.hc_count if self.use_combine else 1, dtype=torch.bfloat16, device=xn.device)
++        kernel(f"hc_down_silu_int8_{tag}")(
++            grid=(self.n_rows, 1, 1),
++            block=(256, 1, 1),
++            args=[xn.contiguous(), self.w_q, self.scales, self.cols, self.rank, self.hc_count, tokens,
++                  out_low, out_inj],
++        )
++        return out_low, out_inj
++
++
++class HCInt8Up:
++    """Per-row symmetric W8A16 HC up projection + fused sigmoid + 4-stream gated mean."""
++
++    def __init__(self, weight: torch.Tensor, hidden: int) -> None:
++        assert weight.shape == (4 * hidden, 256), weight.shape
++        self.hidden = hidden
++        w = weight.float()
++        max_abs = w.abs().amax(dim=-1).clamp(min=1e-8)
++        self.scales = (max_abs / 127.0).contiguous()
++        self.w_q = (w / self.scales[:, None]).round().clamp(-127, 127).to(torch.int8).contiguous()
++
++    def __call__(self, low: torch.Tensor, xn: torch.Tensor) -> torch.Tensor:
++        tokens = low.shape[0]
++        out = torch.empty(tokens, self.hidden, dtype=torch.bfloat16, device=xn.device)
++        kernel("hc_up_gate_mix_int8_mma")(
++            grid=(self.hidden // 16, 1, 1),
++            block=(128, 1, 1),
++            args=[low.contiguous(), xn.contiguous(), self.w_q, self.scales, self.hidden, tokens, out],
++        )
++        return out
++
++
++class NgramLookup:
++    """Graph-capturable inline UVA lookup for int4 n-gram tables."""
++
++    def __init__(self, codes_uva: torch.Tensor, scales_uva: torch.Tensor) -> None:
++        self.codes_uva = codes_uva
++        self.scales_uva = scales_uva
++
++    def __call__(self, ngram_ids: torch.Tensor) -> torch.Tensor:
++        ids = ngram_ids.contiguous()
++        out = torch.empty(*ids.shape, 128, dtype=torch.bfloat16, device=ids.device)
++        if ids.numel() > 0:
++            kernel("ngram_int4_rows")(grid=(ids.numel(), 1, 1), block=(16, 1, 1),
++                                      args=[self.codes_uva, self.scales_uva, ids, out])
++        return out
++
++
+ class Experts:
+     """Routed experts of one layer: gate_up [256, 1024, 2048] and down [256, 2048, 512]."""
+ 
+@@ -235,7 +434,7 @@
+         if tokens == 1:  # top-k experts are distinct: every pair is its own group
+             group_expert, group_start, order, pairs = topk_ids, self.identity[: count + 1], self.identity[:count], "p1"
+         else:
+-            pairs = "p4"
++            pairs = "p8" if tokens >= 5 else "p4"
+             order = torch.empty(count, dtype=torch.int32, device=x.device)
+             group_expert = torch.empty(count, dtype=torch.int32, device=x.device)
+             group_start = torch.empty(count + 1, dtype=torch.int32, device=x.device)
+@@ -243,8 +442,10 @@
+                                 args=[topk_ids, count, order, group_expert, group_start])
+         q, stats = self.rotate_in.quantize(x)
+         g, d, r = self.gate_up, self.down, self.rotate_down
++        gu_block = 256 if pairs == "p1" else 128
++        dn_block = 64 if pairs == "p8" else 128
+         gate_up = torch.empty(count, g.rows, dtype=torch.bfloat16, device=x.device)
+-        kernel(f"moe_gemv_gate_up_{pairs}")(grid=(g.rows // 32, count, 1), block=(256, 1, 1),
++        kernel(f"moe_gemv_gate_up_{pairs}")(grid=(g.rows // 32, count, 1), block=(gu_block, 1, 1),
+                                             args=[g.words, g.word_offset, g.bits_gpu, g.scales, group_expert,
+                                                   group_start, order, topk, q, stats, gate_up])
+         down_q = torch.empty(count, d.cols // 4, 2, dtype=torch.int32, device=x.device)
+@@ -252,7 +453,7 @@
+         kernel("act_transform_512")(grid=(count, 1, 1), block=(32, 1, 1),
+                                     args=[gate_up, r.signs, r.small_q, down_q, down_stats])
+         y = torch.empty(count, d.rows, dtype=torch.bfloat16, device=x.device)
+-        kernel(f"moe_gemv_down_{pairs}")(grid=(d.rows // 32, count, 1), block=(256, 1, 1),
++        kernel(f"moe_gemv_down_{pairs}")(grid=(d.rows // 32, count, 1), block=(dn_block, 1, 1),
+                                          args=[d.words, d.word_offset, d.bits_gpu, d.scales, group_expert, group_start,
+                                                order, 1, down_q, down_stats, y])
+         out = torch.empty(tokens, d.rows, dtype=torch.bfloat16, device=x.device)
+@@ -372,3 +573,60 @@
+ @embed_op.register_fake
+ def _(ids: torch.Tensor, layer: int) -> torch.Tensor:
+     return ids.new_empty(ids.numel(), LAYERS[layer].cols, dtype=torch.bfloat16)
++
++
++@torch.library.custom_op("qwen4_s::draft_top_tokens", mutates_args=())
++def draft_top_tokens_op(x: torch.Tensor, layer: int) -> torch.Tensor:
++    return LAYERS[layer](x)
++
++
++@draft_top_tokens_op.register_fake
++def _(x: torch.Tensor, layer: int) -> torch.Tensor:
++    return x.new_empty(x.shape[0], dtype=torch.int64)
++
++
++@torch.library.custom_op("qwen4_s::ngram_int4", mutates_args=())
++def ngram_int4_op(ngram_ids: torch.Tensor, layer: int) -> torch.Tensor:
++    return LAYERS[layer](ngram_ids)
++
++
++@ngram_int4_op.register_fake
++def _(ngram_ids: torch.Tensor, layer: int) -> torch.Tensor:
++    return ngram_ids.new_empty(*ngram_ids.shape, 128, dtype=torch.bfloat16)
++
++
++@torch.library.custom_op("qwen4_s::draft_topk_tokens", mutates_args=())
++def draft_topk_tokens_op(x: torch.Tensor, layer: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
++    return LAYERS[layer].topk(x, k)
++
++
++@draft_topk_tokens_op.register_fake
++def _(x: torch.Tensor, layer: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
++    return (
++        x.new_empty(x.shape[0], k, dtype=torch.int64),
++        x.new_empty(x.shape[0], k, dtype=torch.float32),
++    )
++
++
++@torch.library.custom_op("qwen4_s::hc_down_int8", mutates_args=())
++def hc_down_int8_op(xn: torch.Tensor, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
++    return LAYERS[layer](xn)
++
++
++@hc_down_int8_op.register_fake
++def _(xn: torch.Tensor, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
++    h = LAYERS[layer]
++    return (
++        xn.new_empty(xn.shape[0], h.rank, dtype=torch.bfloat16),
++        xn.new_empty(xn.shape[0], h.hc_count if h.use_combine else 1, dtype=torch.bfloat16),
++    )
++
++
++@torch.library.custom_op("qwen4_s::hc_up_int8", mutates_args=())
++def hc_up_int8_op(low: torch.Tensor, xn: torch.Tensor, layer: int) -> torch.Tensor:
++    return LAYERS[layer](low, xn)
++
++
++@hc_up_int8_op.register_fake
++def _(low: torch.Tensor, xn: torch.Tensor, layer: int) -> torch.Tensor:
++    return xn.new_empty(xn.shape[0], LAYERS[layer].hidden, dtype=torch.bfloat16)

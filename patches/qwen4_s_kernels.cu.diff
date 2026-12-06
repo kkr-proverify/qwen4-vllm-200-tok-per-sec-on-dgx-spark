@@ -1,0 +1,499 @@
+--- a/qwen4_s/kernels.cu
++++ b/qwen4_s/kernels.cu
+@@ -1,3 +1,6 @@
++// SPDX-License-Identifier: Apache-2.0 (as distributed with trymirai/Qwen4-35B-A3B-S)
++// Modified for the NVIDIA DGX Spark (GB10, SM121) by the dgx-spark-omarchy-qwen4s project; see patches/ for the changes.
++//
+ // Qwen4 S kernels, compiled at runtime with NVRTC (torch.cuda._utils._nvrtc_compile): no CUDA toolkit needed.
+ //
+ // A trellis row of `cols` rotated weights is a 16-bit state path of cols / 2 steps (FORMAT.md). Its tape is the MSB-first
+@@ -361,18 +364,18 @@
+ __device__ __forceinline__ void moe_gemv_body(const u32* __restrict__ words, const float* __restrict__ scales, int rows,
+                                               int cols, const int* __restrict__ order, int first, int end, int input_div,
+                                               const uint2* __restrict__ q, const float* __restrict__ stats,
+-                                              u16* __restrict__ y, int (*partial)[PAIRS][WARPS][32]) {
+-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, chunks = cols / 64, row = blockIdx.x * 32 + lane;
++                                              u16* __restrict__ y, int (*partial)[PAIRS][WARPS][32],
++                                              int* s_pair, const uint2** s_x) {
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, chunks = cols / 64, row = blockIdx.x * 32 + lane;
+     const u32* lane_words = words + static_cast<i64>(blockIdx.x) * row_words(cols, T) * 32 + lane;
+     for (int batch = first; batch < end; batch += PAIRS) {
+         const int n = min(PAIRS, end - batch);
+-        int pair[PAIRS];
+-        const uint2* x[PAIRS];
+-#pragma unroll
+-        for (int b = 0; b < PAIRS; ++b) {
+-            pair[b] = order[batch + min(b, n - 1)];
+-            x[b] = q + static_cast<i64>(pair[b] / input_div) * (cols / 4);
++        if (tid < PAIRS) {
++            const int p = order[batch + min(tid, n - 1)];
++            s_pair[tid] = p;
++            s_x[tid] = q + static_cast<i64>(p / input_div) * (cols / 4);
+         }
++        __syncthreads();
+         int coarse[PAIRS] = {}, fine[PAIRS] = {};
+         for (int chunk = warp; chunk < chunks; chunk += WARPS) {
+             u32 w[T + 1];
+@@ -380,8 +383,8 @@
+             decode_chunk<T>(w, [&](u32 levels, int g) {
+ #pragma unroll
+                 for (int b = 0; b < PAIRS; ++b) {
+-                    if (b >= n) continue;
+-                    const uint2 value = __ldg(x[b] + chunk * 16 + g);
++                    if (b >= n) break;
++                    const uint2 value = __ldg(s_x[b] + chunk * 16 + g);
+                     coarse[b] = dp4a_us(levels, value.x, coarse[b]);
+                     fine[b] = dp4a_us(levels, value.y, fine[b]);
+                 }
+@@ -389,6 +392,7 @@
+         }
+ #pragma unroll
+         for (int b = 0; b < PAIRS; ++b) {
++            if (b >= n) break;
+             partial[0][b][warp][lane] = coarse[b];
+             partial[1][b][warp][lane] = fine[b];
+         }
+@@ -396,40 +400,45 @@
+         if (warp == 0)
+ #pragma unroll
+             for (int b = 0; b < PAIRS; ++b) {
+-                if (b >= n) continue;
++                if (b >= n) break;
+                 int c = 0, f = 0;
+ #pragma unroll
+                 for (int w = 0; w < WARPS; ++w) {
+                     c += partial[0][b][w][lane];
+                     f += partial[1][b][w][lane];
+                 }
+-                const float* token = stats + static_cast<i64>(pair[b] / input_div) * 8;
+-                y[static_cast<i64>(pair[b]) * rows + row] = float_to_bf16(output_float(c, f, token, scales[row]));
++                const int p = s_pair[b];
++                const float* token = stats + static_cast<i64>(p / input_div) * 8;
++                y[static_cast<i64>(p) * rows + row] = float_to_bf16(output_float(c, f, token, scales[row]));
+             }
+-        __syncthreads();  // partial is reused by the next batch
++        __syncthreads();  // partial / s_pair / s_x are reused by the next batch
+     }
+ }
+ 
+-// _p1: one token (each group is one pair); _p4: up to 4 pairs per chunk decode (an MTP verify batch shares ~1/3 of
+-// its experts between tokens).
++// _p1: one token (each group is one pair); _p4/_p8: up to 4/8 pairs per chunk decode, with GB10-tuned WARPS
++// (4 warps for gate_up, 2/4 warps for down) and smem pair metadata for zero register spills.
+ #define MOE_GEMV(NAME, ROWS, COLS, WARPS, PAIRS)                                                                     \
+     extern "C" __global__ void __launch_bounds__(32 * WARPS)                                                          \
+         NAME(const u32* words, const i64* word_offset, const u8* expert_bits, const float* scales,                    \
+              const int* group_expert, const int* group_start, const int* order, int input_div, const uint2* q,        \
+              const float* stats, u16* y) {                                                                            \
+         __shared__ int partial[2][PAIRS][WARPS][32];                                                                  \
++        __shared__ int s_pair[PAIRS];                                                                                 \
++        __shared__ const uint2* s_x[PAIRS];                                                                           \
+         const int expert = group_expert[blockIdx.y];                                                                  \
+         if (expert < 0) return;                                                                                       \
+         SWITCH_BITS(expert_bits[expert],                                                                              \
+                     moe_gemv_body<T, WARPS, PAIRS>(words + word_offset[expert],                                       \
+                                                    scales + static_cast<i64>(expert) * ROWS, ROWS, COLS, order,       \
+                                                    group_start[blockIdx.y], group_start[blockIdx.y + 1], input_div,   \
+-                                                   q, stats, y, partial))                                             \
++                                                   q, stats, y, partial, s_pair, s_x))                                \
+     }
+ MOE_GEMV(moe_gemv_gate_up_p1, 1024, 2048, 8, 1)
+-MOE_GEMV(moe_gemv_gate_up_p4, 1024, 2048, 8, 4)
+-MOE_GEMV(moe_gemv_down_p1, 2048, 512, 8, 1)
+-MOE_GEMV(moe_gemv_down_p4, 2048, 512, 8, 4)
++MOE_GEMV(moe_gemv_gate_up_p4, 1024, 2048, 4, 4)
++MOE_GEMV(moe_gemv_gate_up_p8, 1024, 2048, 4, 8)
++MOE_GEMV(moe_gemv_down_p1, 2048, 512, 4, 1)
++MOE_GEMV(moe_gemv_down_p4, 2048, 512, 4, 4)
++MOE_GEMV(moe_gemv_down_p8, 2048, 512, 2, 8)
+ 
+ // moe_combine: grid (tokens, hidden / 256), out[m] = sum over slots k with an expert of weights[m, k] * y[m * topk + k]
+ // (fp32 sum in slot order, then bf16).
+@@ -634,6 +643,387 @@
+ LEVELS_MMA(u16, bf16)
+ LEVELS_MMA(float, f32)
+ 
++// On-the-fly trellis dense matmul (tokens <= 8): decodes T-bit trellis words straight into dp4a_us accumulators in
++// registers without expanding dense weights to 8-bit level bytes. On GB10 (4.9 GB/s per SM), decoding T=10 (5.0 bpw)
++// or T=9 (4.5 bpw) on the fly stays strictly memory-bandwidth-bound while cutting dense DRAM reads by 37.5-43.8%.
++// Computes the exact same int32 dot products and output_float as levels_gemv/levels_mma (bit-exact).
++template <int T, typename Out, int WARPS, int M, bool DYNAMIC_M>
++__device__ __forceinline__ void trellis_dense_body(const u32* __restrict__ words, int cols,
++                                                   const float* __restrict__ rowscale, const uint2* __restrict__ q,
++                                                   int tokens, const float* __restrict__ stats, Out* __restrict__ y,
++                                                   int* __restrict__ acc, int* __restrict__ counter,
++                                                   int (*partial)[M][WARPS][32], int* last_flag) {
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
++    const int chunks = cols / 64, rows = gridDim.x * 32, split = gridDim.y;
++    const int row = blockIdx.x * 32 + lane;
++    const int begin = blockIdx.y * chunks / split, end = (blockIdx.y + 1) * chunks / split;
++    const u32* lane_words = words + static_cast<i64>(blockIdx.x) * row_words(cols, T) * 32 + lane;
++    const int stride_q = cols / 4;
++    int coarse[M] = {}, fine[M] = {};
++    for (int chunk = begin + warp; chunk < end; chunk += WARPS) {
++        u32 w[T + 1];
++        load_chunk<T>(lane_words, chunk, w);
++        decode_chunk<T>(w, [&](u32 levels, int g) {
++            const int q_off = chunk * 16 + g;
++#pragma unroll
++            for (int m = 0; m < M; ++m) {
++                if constexpr (DYNAMIC_M) {
++                    if (m >= tokens) continue;
++                }
++                const uint2 value = __ldg(q + static_cast<i64>(m) * stride_q + q_off);
++                coarse[m] = dp4a_us(levels, value.x, coarse[m]);
++                fine[m] = dp4a_us(levels, value.y, fine[m]);
++            }
++        });
++    }
++#pragma unroll
++    for (int m = 0; m < M; ++m) {
++        partial[0][m][warp][lane] = coarse[m];
++        partial[1][m][warp][lane] = fine[m];
++    }
++    __syncthreads();
++    int c[M] = {}, f[M] = {};
++    if (warp == 0) {
++#pragma unroll
++        for (int m = 0; m < M; ++m) {
++            if constexpr (DYNAMIC_M) {
++                if (m >= tokens) continue;
++            }
++#pragma unroll
++            for (int w_idx = 0; w_idx < WARPS; ++w_idx) {
++                c[m] += partial[0][m][w_idx][lane];
++                f[m] += partial[1][m][w_idx][lane];
++            }
++        }
++    }
++    if (split > 1) {
++        if (warp == 0) {
++#pragma unroll
++            for (int m = 0; m < M; ++m) {
++                if constexpr (DYNAMIC_M) {
++                    if (m >= tokens) continue;
++                }
++                atomicAdd(acc + (2 * m) * rows + row, c[m]);
++                atomicAdd(acc + (2 * m + 1) * rows + row, f[m]);
++            }
++        }
++        __threadfence();
++        __syncthreads();
++        if (threadIdx.x == 0) *last_flag = atomicAdd(counter + blockIdx.x, 1) == split - 1;
++        __syncthreads();
++        if (!*last_flag) return;
++        __threadfence();
++        if (warp == 0) {
++#pragma unroll
++            for (int m = 0; m < M; ++m) {
++                if constexpr (DYNAMIC_M) {
++                    if (m >= tokens) continue;
++                }
++                c[m] = atomicExch(acc + (2 * m) * rows + row, 0);
++                f[m] = atomicExch(acc + (2 * m + 1) * rows + row, 0);
++            }
++        }
++        if (threadIdx.x == 0) counter[blockIdx.x] = 0;
++    }
++    if (warp == 0) {
++        const float scale = rowscale[row];
++#pragma unroll
++        for (int m = 0; m < M; ++m) {
++            if constexpr (DYNAMIC_M) {
++                if (m >= tokens) continue;
++            }
++            store<Out>(y, static_cast<i64>(m) * rows + row, output_float(c[m], f[m], stats + m * 8, scale));
++        }
++    }
++}
++
++#define SWITCH_DENSE_BITS(bits, ...)                          \
++    switch (bits) {                                           \
++        case 9: { constexpr int T = 9; __VA_ARGS__; break; }  \
++        case 10: { constexpr int T = 10; __VA_ARGS__; break; }\
++        case 8: { constexpr int T = 8; __VA_ARGS__; break; }  \
++        default: __trap();                                    \
++    }
++
++#define TRELLIS_DENSE(OUT, SUFFIX, M, DYN)                                                                            \
++    extern "C" __global__ void __launch_bounds__(256)                                                                 \
++        trellis_dense_##SUFFIX##_m##M(const u32* words, int bits, int cols, const float* rowscale, const uint2* q,    \
++                                      int tokens, const float* stats, OUT* y, int* acc, int* counter) {               \
++        __shared__ int partial[2][M][8][32];                                                                          \
++        __shared__ int last_flag;                                                                                     \
++        SWITCH_DENSE_BITS(bits, trellis_dense_body<T, OUT, 8, M, DYN>(words, cols, rowscale, q, tokens, stats, y,     \
++                                                                      acc, counter, partial, &last_flag))             \
++    }
++TRELLIS_DENSE(u16, bf16, 1, false)
++TRELLIS_DENSE(u16, bf16, 2, false)
++TRELLIS_DENSE(u16, bf16, 3, false)
++TRELLIS_DENSE(u16, bf16, 4, false)
++TRELLIS_DENSE(u16, bf16, 8, true)
++TRELLIS_DENSE(float, f32, 1, false)
++TRELLIS_DENSE(float, f32, 2, false)
++TRELLIS_DENSE(float, f32, 3, false)
++TRELLIS_DENSE(float, f32, 4, false)
++TRELLIS_DENSE(float, f32, 8, true)
++
++// Fused on-the-fly trellis decode + int8 tensor core MMA (m16n8k32) for 2..8 tokens.
++// Decodes 32 rows x 64 cols per warp into 9 KB bank-conflict-free staging smem, then issues 8 mma_u8s8 instructions
++// (two 16-row tiles x 2 halves x 2 activation planes) — 32x fewer math ops than scalar dp4a at M=8, 100% bit-exact.
++union TrellisMmaShared {
++    u32 stage[8][32][9];
++    int partial[8][2][2][4][32];
++};
++
++template <int T, typename Out>
++__device__ __forceinline__ void trellis_dense_mma_body(const u32* __restrict__ words, int cols,
++                                                       const float* __restrict__ rowscale, const uint2* __restrict__ q,
++                                                       int tokens, const float* __restrict__ stats, Out* __restrict__ y,
++                                                       int* __restrict__ acc, int* __restrict__ counter,
++                                                       TrellisMmaShared& sh, int* last_flag) {
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, group = lane >> 2, quad = lane & 3;
++    const int chunks = cols / 64, rows = gridDim.x * 32, split = gridDim.y, first = blockIdx.x * 32;
++    const int begin = blockIdx.y * chunks / split, end = (blockIdx.y + 1) * chunks / split;
++    const u32* lane_words = words + static_cast<i64>(blockIdx.x) * row_words(cols, T) * 32 + lane;
++    const uint4* x_u4 = reinterpret_cast<const uint4*>(q) + static_cast<i64>(min(group, tokens - 1)) * (cols / 8) + quad;
++    int top_p0[4] = {}, top_p1[4] = {}, bot_p0[4] = {}, bot_p1[4] = {};
++    for (int chunk = begin + warp; chunk < end; chunk += 8) {
++        u32 w[T + 1];
++        load_chunk<T>(lane_words, chunk, w);
++        decode_chunk<T>(w, [&](u32 levels, int g) {
++            sh.stage[warp][lane][g & 7] = levels;
++            if ((g & 7) == 7) {
++                __syncwarp();
++                const u32 a0 = sh.stage[warp][group][2 * quad];
++                const u32 a1 = sh.stage[warp][group + 8][2 * quad];
++                const u32 a2 = sh.stage[warp][group][2 * quad + 1];
++                const u32 a3 = sh.stage[warp][group + 8][2 * quad + 1];
++                const u32 c0 = sh.stage[warp][group + 16][2 * quad];
++                const u32 c1 = sh.stage[warp][group + 24][2 * quad];
++                const u32 c2 = sh.stage[warp][group + 16][2 * quad + 1];
++                const u32 c3 = sh.stage[warp][group + 24][2 * quad + 1];
++                const uint4 xv = __ldg(x_u4 + chunk * 8 + (g >> 3) * 4);
++                mma_u8s8(top_p0, a0, a1, a2, a3, xv.x, xv.z);
++                mma_u8s8(top_p1, a0, a1, a2, a3, xv.y, xv.w);
++                mma_u8s8(bot_p0, c0, c1, c2, c3, xv.x, xv.z);
++                mma_u8s8(bot_p1, c0, c1, c2, c3, xv.y, xv.w);
++                __syncwarp();
++            }
++        });
++    }
++    __syncthreads();
++#pragma unroll
++    for (int f = 0; f < 4; ++f) {
++        sh.partial[warp][0][0][f][lane] = top_p0[f];
++        sh.partial[warp][0][1][f][lane] = top_p1[f];
++        sh.partial[warp][1][0][f][lane] = bot_p0[f];
++        sh.partial[warp][1][1][f][lane] = bot_p1[f];
++    }
++    __syncthreads();
++    const int half = threadIdx.x >> 7, t128 = threadIdx.x & 127;
++    const int f = t128 >> 5, owner = t128 & 31;
++    const int row = first + 16 * half + (owner >> 2) + 8 * (f >> 1);
++    const int token = 2 * (owner & 3) + (f & 1);
++    int coarse = 0, fine = 0;
++#pragma unroll
++    for (int w_idx = 0; w_idx < 8; ++w_idx) {
++        coarse += sh.partial[w_idx][half][0][f][owner];
++        fine += sh.partial[w_idx][half][1][f][owner];
++    }
++    const bool mine = token < tokens;
++    if (split > 1) {
++        if (mine) {
++            atomicAdd(acc + (2 * token) * rows + row, coarse);
++            atomicAdd(acc + (2 * token + 1) * rows + row, fine);
++        }
++        __threadfence();
++        __syncthreads();
++        if (threadIdx.x == 0) *last_flag = atomicAdd(counter + blockIdx.x, 1) == split - 1;
++        __syncthreads();
++        if (!*last_flag) return;
++        __threadfence();
++        if (mine) {
++            coarse = atomicExch(acc + (2 * token) * rows + row, 0);
++            fine = atomicExch(acc + (2 * token + 1) * rows + row, 0);
++        }
++        if (threadIdx.x == 0) counter[blockIdx.x] = 0;
++    }
++    if (mine)
++        store<Out>(y, static_cast<i64>(token) * rows + row, output_float(coarse, fine, stats + token * 8, rowscale[row]));
++}
++
++#define TRELLIS_DENSE_MMA(OUT, SUFFIX)                                                                                \
++    extern "C" __global__ void __launch_bounds__(256)                                                                 \
++        trellis_dense_mma_##SUFFIX(const u32* words, int bits, int cols, const float* rowscale, const uint2* q,       \
++                                   int tokens, const float* stats, OUT* y, int* acc, int* counter) {                  \
++        __shared__ TrellisMmaShared sh;                                                                               \
++        __shared__ int last_flag;                                                                                     \
++        SWITCH_DENSE_BITS(bits, trellis_dense_mma_body<T, OUT>(words, cols, rowscale, q, tokens, stats, y, acc,       \
++                                                               counter, sh, &last_flag))                              \
++    }
++TRELLIS_DENSE_MMA(u16, bf16)
++TRELLIS_DENSE_MMA(float, f32)
++
++// ---------------------------------------------------------------------------------------------------------------
++// Optional per-row symmetric W8A16 (INT8 weights, BF16 activations, FP32 accumulation) HyperConnection kernels
++// (enabled only via QWEN4S_HC_INT8=1, quality-gated). Cuts HC weight traffic by 50% (0.686 GB -> 0.343 GB/step).
++
++template <int M, bool DYNAMIC_M>
++__device__ __forceinline__ void hc_down_silu_int8_body(const u16* __restrict__ xn, const u8* __restrict__ w_q,
++                                                       const float* __restrict__ scales, int cols, int rank,
++                                                       int hc_count, int tokens, u16* __restrict__ out_low,
++                                                       u16* __restrict__ out_inj) {
++    __shared__ float smem[M][8];
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const int row = blockIdx.x;
++    const int n_vecs = cols / 8;
++    const uint2* w_row = reinterpret_cast<const uint2*>(w_q + static_cast<i64>(row) * cols);
++    float acc[M] = {};
++    for (int v = tid; v < n_vecs; v += 256) {
++        const uint2 w8 = __ldg(w_row + v);
++        float wf[8];
++#pragma unroll
++        for (int b = 0; b < 4; ++b) {
++            wf[b] = static_cast<float>(static_cast<s8>((w8.x >> (8 * b)) & 0xFFu));
++            wf[4 + b] = static_cast<float>(static_cast<s8>((w8.y >> (8 * b)) & 0xFFu));
++        }
++#pragma unroll
++        for (int m = 0; m < M; ++m) {
++            if constexpr (DYNAMIC_M) {
++                if (m >= tokens) continue;
++            }
++            const uint4 xv = __ldg(reinterpret_cast<const uint4*>(xn + static_cast<i64>(m) * cols) + v);
++            const u32 words[4] = {xv.x, xv.y, xv.z, xv.w};
++            float sum = acc[m];
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                sum = fmaf(bf16_to_float(static_cast<u16>(words[i])), wf[2 * i], sum);
++                sum = fmaf(bf16_to_float(static_cast<u16>(words[i] >> 16)), wf[2 * i + 1], sum);
++            }
++            acc[m] = sum;
++        }
++    }
++#pragma unroll
++    for (int m = 0; m < M; ++m) {
++        if constexpr (DYNAMIC_M) {
++            if (m >= tokens) continue;
++        }
++        float v = acc[m];
++        for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_xor_sync(0xffffffffu, v, offset);
++        if (lane == 0) smem[m][warp] = v;
++    }
++    __syncthreads();
++    if (tid == 0) {
++        const float sc = scales[row];
++        const float inv_hc = 1.0f / static_cast<float>(hc_count);
++#pragma unroll
++        for (int m = 0; m < M; ++m) {
++            if constexpr (DYNAMIC_M) {
++                if (m >= tokens) continue;
++            }
++            float total = 0.0f;
++#pragma unroll
++            for (int w = 0; w < 8; ++w) total += smem[m][w];
++            float val = total * sc;
++            if (row < rank) {
++                val = bf16_to_float(float_to_bf16(val)) * inv_hc;
++                val = val / (1.0f + __expf(-val));
++                out_low[static_cast<i64>(m) * rank + row] = float_to_bf16(val);
++            } else {
++                out_inj[static_cast<i64>(m) * hc_count + (row - rank)] = float_to_bf16(val);
++            }
++        }
++    }
++}
++
++#define HC_DOWN_INT8(M, DYN)                                                                                          \
++    extern "C" __global__ void __launch_bounds__(256)                                                                 \
++        hc_down_silu_int8_m##M(const u16* xn, const u8* w_q, const float* scales, int cols, int rank, int hc_count,   \
++                               int tokens, u16* out_low, u16* out_inj) {                                              \
++        hc_down_silu_int8_body<M, DYN>(xn, w_q, scales, cols, rank, hc_count, tokens, out_low, out_inj);              \
++    }
++HC_DOWN_INT8(1, false)
++HC_DOWN_INT8(2, false)
++HC_DOWN_INT8(3, false)
++HC_DOWN_INT8(4, false)
++HC_DOWN_INT8(8, true)
++
++__device__ __forceinline__ void mma_bf16_m16n8k16(float (&c)[4], u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
++    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
++                 "{%0, %1, %2, %3};"
++                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++}
++
++__device__ __forceinline__ u32 s8_pair_to_bf16x2(s8 lo, s8 hi) {
++    return static_cast<u32>(float_to_bf16(static_cast<float>(lo))) |
++           (static_cast<u32>(float_to_bf16(static_cast<float>(hi))) << 16);
++}
++
++// Tensor-core W8A16 HC up + sigmoid + 4-stream gated mean (1..8 tokens, hc_count=4, rank=256).
++// Each CTA handles 16 hidden columns across all 4 streams (4 warps, 1 warp/stream), decoding int8 -> bf16 in registers
++// and issuing mma.m16n8k16 directly — half the weight bandwidth of BF16 hc_up_gate_mix_small_m with full TC throughput.
++extern "C" __global__ void __launch_bounds__(128)
++    hc_up_gate_mix_int8_mma(const u16* __restrict__ low, const u16* __restrict__ xn, const u8* __restrict__ w_q,
++                            const float* __restrict__ scales, int hidden, int tokens, u16* __restrict__ out) {
++    __shared__ u32 s_low[8][128];       // [token][128 bf16x2 pairs = 256 cols] (4 KB)
++    __shared__ float s_gated[4][8][16]; // [stream][token][16 hidden cols] (2 KB)
++    const int tid = threadIdx.x, lane = tid & 31, stream = tid >> 5;
++    const int group = lane >> 2, quad = lane & 3;
++    const int h_base = blockIdx.x * 16;
++    for (int m = 0; m < tokens; ++m) {
++        s_low[m][tid] = __ldg(reinterpret_cast<const u32*>(low + static_cast<i64>(m) * 256) + tid);
++    }
++    __syncthreads();
++    const int r0 = stream * hidden + h_base + group;
++    const int r1 = r0 + 8;
++    const uint4* w0 = reinterpret_cast<const uint4*>(w_q + static_cast<i64>(r0) * 256) + quad;
++    const uint4* w1 = reinterpret_cast<const uint4*>(w_q + static_cast<i64>(r1) * 256) + quad;
++    const int tok_b = min(group, tokens - 1);
++    float acc[4] = {};
++    // 4 blocks of 64 cols = 256 cols; each uint4 load gives 16 int8 cols (8 cols per mma k16 half-step).
++    // Permuted column order within each 64-col block matches both A (w_q) and B (s_low) identically!
++#pragma unroll
++    for (int blk = 0; blk < 4; ++blk) {
++        const uint4 v0 = __ldg(w0 + blk * 4);
++        const uint4 v1 = __ldg(w1 + blk * 4);
++        const u32 w0w[4] = {v0.x, v0.y, v0.z, v0.w};
++        const u32 w1w[4] = {v1.x, v1.y, v1.z, v1.w};
++        const int col_base = blk * 32 + quad * 8; // in bf16x2 units (= 64*blk + 16*quad cols)
++#pragma unroll
++        for (int p = 0; p < 4; ++p) {
++            // 4 int8s = 2 bf16x2 pairs -> a0, a2 for row r0 and a1, a3 for row r1
++            const u32 x0 = w0w[p], x1 = w1w[p];
++            const u32 a0 = s8_pair_to_bf16x2(static_cast<s8>(x0 & 0xFFu), static_cast<s8>((x0 >> 8) & 0xFFu));
++            const u32 a2 = s8_pair_to_bf16x2(static_cast<s8>((x0 >> 16) & 0xFFu), static_cast<s8>((x0 >> 24) & 0xFFu));
++            const u32 a1 = s8_pair_to_bf16x2(static_cast<s8>(x1 & 0xFFu), static_cast<s8>((x1 >> 8) & 0xFFu));
++            const u32 a3 = s8_pair_to_bf16x2(static_cast<s8>((x1 >> 16) & 0xFFu), static_cast<s8>((x1 >> 24) & 0xFFu));
++            const u32 b0 = s_low[tok_b][col_base + 2 * p];
++            const u32 b1 = s_low[tok_b][col_base + 2 * p + 1];
++            mma_bf16_m16n8k16(acc, a0, a1, a2, a3, b0, b1);
++        }
++    }
++    const float sc0 = scales[r0], sc1 = scales[r1];
++    const int t0 = 2 * quad, t1 = 2 * quad + 1;
++    if (t0 < tokens) {
++        const float g0 = 1.0f / (1.0f + __expf(-(acc[0] * sc0)));
++        const float g2 = 1.0f / (1.0f + __expf(-(acc[2] * sc1)));
++        s_gated[stream][t0][group] = g0 * bf16_to_float(xn[static_cast<i64>(t0) * (4 * hidden) + r0]);
++        s_gated[stream][t0][group + 8] = g2 * bf16_to_float(xn[static_cast<i64>(t0) * (4 * hidden) + r1]);
++    }
++    if (t1 < tokens) {
++        const float g1 = 1.0f / (1.0f + __expf(-(acc[1] * sc0)));
++        const float g3 = 1.0f / (1.0f + __expf(-(acc[3] * sc1)));
++        s_gated[stream][t1][group] = g1 * bf16_to_float(xn[static_cast<i64>(t1) * (4 * hidden) + r0]);
++        s_gated[stream][t1][group + 8] = g3 * bf16_to_float(xn[static_cast<i64>(t1) * (4 * hidden) + r1]);
++    }
++    __syncthreads();
++    const int total_elems = tokens * 16;
++    for (int idx = tid; idx < total_elems; idx += 128) {
++        const int m = idx >> 4, c = idx & 15;
++        const float sum = ((s_gated[0][m][c] + s_gated[1][m][c]) + s_gated[2][m][c]) + s_gated[3][m][c];
++        out[static_cast<i64>(m) * hidden + h_base + c] = float_to_bf16(sum * 0.25f);
++    }
++}
++
+ // products: [2 * tokens][rows] int32, plane 0 of every token first, then plane 1. Grid (rows / 256, tokens).
+ template <typename Out>
+ __device__ __forceinline__ void prefill_output_body(const int* __restrict__ products, int tokens, int rows,
