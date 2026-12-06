@@ -1,0 +1,4 @@
+FROM docker.io/vllm/vllm-openai@sha256:20bfd4b1ecb07c671801cf648ab21bd54a169b478c53eaa43726db7d562cef7f
+COPY qwen4_s-0.1.0-py3-none-any.whl /tmp/
+# wheel pins vllm==0.34.0; keep the image's vLLM nightly instead
+RUN pip install --no-deps /tmp/qwen4_s-0.1.0-py3-none-any.whl && rm /tmp/*.whl

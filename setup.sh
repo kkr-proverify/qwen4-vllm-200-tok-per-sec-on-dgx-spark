@@ -166,3 +166,24 @@ done
 echo "$WHEEL_SHA256  $MODEL_DIR/vllm/$WHEEL_NAME" | sha256sum --check --quiet - \
   || die "$WHEEL_NAME does not match the pinned sha256: the model download is not the expected revision"
 ok "models present and verified"
+
+# ---- 6. container image -----------------------------------------------------------------------------------------
+step "Building the container image $IMAGE"
+HASH="$( { (cd "$REPO_DIR/image" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum); echo "$WHEEL_SHA256"; } \
+  | sha256sum | cut -c1-16)"
+CURRENT="$(podman image inspect "$IMAGE" --format '{{index .Labels "qwen4s-spark.hash"}}' 2>/dev/null || true)"
+if [ "$REBUILD" = 0 ] && [ "$CURRENT" = "$HASH" ]; then
+  ok "image is up to date ($HASH)"
+else
+  if ! podman image exists "$BASE_IMAGE"; then
+    info "pulling the vLLM base image (~28 GB, pinned by digest)..."
+    podman pull "$BASE_IMAGE" \
+      || die "could not pull $BASE_IMAGE (nightly digests can disappear from Docker Hub; see README, Troubleshooting)"
+  fi
+  CTX="$(mktemp -d)"; trap 'rm -rf "$CTX"' EXIT
+  cp -r "$REPO_DIR/image/." "$CTX/"
+  cp "$MODEL_DIR/vllm/$WHEEL_NAME" "$CTX/"
+  podman build --label "qwen4s-spark.hash=$HASH" -t "$IMAGE" "$CTX"
+  rm -rf "$CTX"; trap - EXIT
+  ok "built $IMAGE ($HASH)"
+fi
