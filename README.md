@@ -3,6 +3,8 @@
 One script that turns an NVIDIA DGX Spark (GB10) running [Omarchy](https://omarchy.org) into a fast, private,
 OpenAI-compatible LLM server:
 
+![Demo: five well-known prompts answered correctly at 180–260 tok/s, recorded in real time](docs/demo.gif)
+
 ```bash
 git clone https://github.com/kkr-proverify/qwen4-vllm-200-tok-per-sec-on-dgx-spark.git && cd qwen4-vllm-200-tok-per-sec-on-dgx-spark
 ./setup.sh
@@ -22,16 +24,14 @@ It runs as a systemd user service that starts at login.
 
 ## Demo
 
-[![Five well-known prompts, all answered correctly at 180–260 tok/s. Click to play the video.](docs/demo-poster.png)](docs/demo.mp4)
-
-**[▶ Watch the 30-second video](docs/demo.mp4)**, recorded in real time on the author's DGX Spark. It runs five
-well-known prompts at temperature 0 and checks every answer automatically: GSM8K test problem #1, HumanEval/0
-(the generated code is run against the official tests), the letter-counting "strawberry" question, the "Sally's
-sisters" puzzle, and 2^100 mod 7. All five are correct, at 180–260 tok/s decode. These answers are short and
-predictable, so they accept more draft tokens than long prose does (see Speed below).
+Recorded in real time on the author's DGX Spark: five well-known prompts at temperature 0, each answer checked
+automatically. They are GSM8K test problem #1, HumanEval/0 (the generated code is run against the official tests), the
+letter-counting "strawberry" question, the "Sally's sisters" puzzle, and 2^100 mod 7. All five are correct, at
+180–260 tok/s decode. These answers are short and predictable, so they accept more draft tokens than long prose
+does (see Speed below). The same recording is in [docs/demo.mp4](docs/demo.mp4).
 
 To record your own: `scripts/demo_record.py --out demo.json` (needs the server running), then
-`uv run --with pillow scripts/demo_render.py demo.json demo.mp4` (needs ffmpeg).
+`uv run --with pillow scripts/demo_render.py demo.json demo.gif` (needs ffmpeg; use `.mp4` for a video file).
 
 ## Speed
 
@@ -169,7 +169,7 @@ scripts/preflight.sh              refuses to start with < 48 GiB free memory
 scripts/bench.py                  stdlib-only single-stream decode benchmark
 scripts/demo_record.py            runs five checked prompts and records the stream with timings
 scripts/demo_render.py            renders a recording as a real-time MP4 (Pillow + ffmpeg)
-docs/demo.mp4                     the demo video; docs/demo.json is the recording it was rendered from
+docs/demo.gif, docs/demo.mp4      the demo; docs/demo.json is the recording both were rendered from
 scripts/make-diffs.sh             regenerates patches/ from the base image and the plugin wheel
 image/Containerfile               pinned vLLM nightly + the qwen4_s plugin + the changes below
 image/patch_qwen4_s.py            load-speed fix applied to the plugin's package.py at build time
