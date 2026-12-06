@@ -77,3 +77,21 @@ existing() { local d="$1"; while [ ! -e "$d" ]; do d="$(dirname "$d")"; done; ec
 free_gb() { df -Pk "$(existing "$1")" | awk 'NR==2 { print int($4 / 1048576) }'; }
 fs_of() { df -P "$(existing "$1")" | awk 'NR==2 { print $1 }'; }
 health_host() { if [ "$BIND" = 0.0.0.0 ] || [ "$BIND" = "::" ]; then echo 127.0.0.1; else echo "$BIND"; fi; }
+
+# ---- 1. sanity --------------------------------------------------------------------------------------------------
+step "Checking the machine"
+[ "$(id -u)" != 0 ] || die "run as your normal user, not root (sudo is used only where needed)"
+[ "$(uname -m)" = aarch64 ] || die "this setup is for the DGX Spark (aarch64); this machine is $(uname -m)"
+have nvidia-smi || die "nvidia-smi not found: install and load the NVIDIA driver first"
+GPU="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)" || true
+[ -n "$GPU" ] || die "nvidia-smi can't see a GPU: check the NVIDIA driver (nvidia-smi)"
+if [ "$GPU" = "NVIDIA GB10" ]; then ok "GPU: $GPU"; else
+  warn "GPU is '$GPU', not 'NVIDIA GB10': the kernels and settings here are tuned for the DGX Spark (SM121)."
+  confirm "This will probably not work."
+fi
+if [ -r /etc/os-release ]; then
+  # shellcheck disable=SC1091
+  . /etc/os-release; ok "OS: ${PRETTY_NAME:-unknown}"
+fi
+MEM_GB="$(awk '/^MemTotal:/ { print int($2 / 1048576) }' /proc/meminfo)"
+[ "$MEM_GB" -ge 100 ] || warn "only ${MEM_GB} GiB of memory; the server needs ~48 GiB free"
