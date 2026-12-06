@@ -1,0 +1,104 @@
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the NVIDIA DGX Spark (GB10, SM121) by the dgx-spark-omarchy-qwen4s project; see patches/ for the changes.
+ """HyperConnection (Gated Residual) utilities — NVIDIA model variant.
+ 
+ Implements the HyperConnection residual scheme proposed in
+@@ -22,6 +23,8 @@
+     )
+ """
+ 
++import os
++
+ import torch
+ from torch import nn
+ 
+@@ -159,6 +162,7 @@
+         )
+         if self._use_hc_up_gate_mix_small_m and (
+             current_platform.is_device_capability_family(100)
++            or current_platform.is_device_capability_family(120)
+             or current_platform.is_device_capability(90)
+         ):
+             # CuTe DSL is imported only where the kernel can run.
+@@ -174,14 +178,50 @@
+                 torch.accelerator.current_device_index(),
+             )
+ 
++        self._hc_int8_enabled = (
++            os.environ.get("QWEN4S_HC_INT8", "0") == "1"
++            and self.hc_count == 4
++            and self.hc_lowrank == 256
++            and self.hidden_size % 16 == 0
++            and w_up.dtype == torch.bfloat16
++            and not batch_invariant
++        )
++        self._hc_down_int8_id: int | None = None
++        self._hc_up_int8_id: int | None = None
++
++    def process_weights_after_loading(self) -> None:
++        if not self._hc_int8_enabled:
++            return
++        from qwen4_s import ops
++
++        w_down = (
++            self.input_mix_weight_down_block_inject.weight
++            if self.use_combine
++            else self.input_mix_weight_down.weight
++        )
++        w_up = self.input_mix_weight_up.weight
++        if w_down.is_meta or w_up.is_meta:
++            return
++        self._hc_down_int8_id = ops.register(
++            ops.HCInt8Down(w_down, self.hc_lowrank, self.hc_count, self.use_combine)
++        )
++        self._hc_up_int8_id = ops.register(ops.HCInt8Up(w_up, self.hidden_size))
++        ops.compile_all()
++
+     def _down_and_inject(
+         self, xn: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+         """Down projection + SiLU; also returns injection logits if combined."""
++        num_tokens = xn.shape[0]
++        if self._hc_int8_enabled and self._hc_down_int8_id is None and not torch.cuda.is_current_stream_capturing():
++            self.process_weights_after_loading()
++        if self._hc_down_int8_id is not None and 1 <= num_tokens <= 8:
++            from qwen4_s import ops
++
++            lowrank, inj = ops.hc_down_int8_op(xn, self._hc_down_int8_id)
++            return (lowrank, inj) if self.use_combine else (lowrank, None)
+         if not self.use_combine:
+             return hc_silu(self.input_mix_weight_down(xn), self.hc_count), None
+-
+-        num_tokens = xn.shape[0]
+         use_sm100 = self._use_hc_down_silu_sm100 and isinstance(
+             self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
+         )
+@@ -212,7 +252,12 @@
+         w_up = self.input_mix_weight_up.weight
+         # LoRA wraps the module after __init__; its delta must not be skipped.
+         lora = not isinstance(self.input_mix_weight_up, ReplicatedLinear)
++        if not lora and self._hc_up_int8_id is not None and 1 <= num_tokens <= 8:
++            from qwen4_s import ops
++
++            return ops.hc_up_int8_op(lowrank, xn, self._hc_up_int8_id)
+         sm100 = current_platform.is_device_capability_family(100)
++        sm120 = current_platform.is_device_capability_family(120)
+         sm90 = current_platform.is_device_capability(90)
+ 
+         if not lora and sm100 and self._use_hc_up_gate_mix_tcgen05:
+@@ -222,8 +267,9 @@
+                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+             return hc_up_gate_mix_tcgen05(lowrank, xn, w_up)
+ 
+-        if not lora and sm90:
+-            if self._use_hc_up_gate_mix_small_m and num_tokens <= 16:
++        if not lora and (sm90 or sm120):
++            max_small_m = 32 if sm120 else 16
++            if self._use_hc_up_gate_mix_small_m and num_tokens <= max_small_m:
+                 from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
+ 
+                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)

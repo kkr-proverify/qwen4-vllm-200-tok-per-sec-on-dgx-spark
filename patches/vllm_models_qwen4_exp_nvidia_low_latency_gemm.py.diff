@@ -1,0 +1,81 @@
+--- a/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py
++++ b/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the NVIDIA DGX Spark (GB10, SM121) by the dgx-spark-omarchy-qwen4s project; see patches/ for the changes.
+ """Qwen4Exp decode GEMM selection on Hopper and Blackwell.
+ 
+ Dispatch follows Kimi-K3 and uses the local `(N, K)` shape and token count.
+@@ -426,6 +427,71 @@
+         8: SkinnyGemmConfig(8, 64, 1, k_unroll=2, vector_width=4, static_k=2560),
+         16: SkinnyGemmConfig(16, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
+     },
++    # --- H=2048 (Qwen4-35B-A3B / Qwen4-S) plans for DGX Spark (GB10, 48 SMs) ---
++    # Shared-expert gate (41x).
++    (1, 2048): {
++        m: SkinnyGemmConfig(m, 128, 1, vector_width=4, static_k=2048)
++        for m in (1, 2, 3, 4, 5, 6, 8)
++    } | {16: SkinnyGemmConfig(16, 64, 1, vector_width=4, static_k=2048)},
++    # GDN fused B/A projection (30x): 64 CTAs saturate all 48 SMs (vs cuBLAS 4 CTAs).
++    (64, 2048): {
++        m: SkinnyGemmConfig(m, 128, 1, vector_width=4, static_k=2048)
++        for m in (1, 2, 3, 4, 5, 6, 8)
++    } | {16: SkinnyGemmConfig(16, 64, 1, vector_width=4, static_k=2048)},
++    # MoE router mlp.gate (41x): 256 CTAs (vs cuBLAS 16 CTAs).
++    (256, 2048): {
++        m: SkinnyGemmConfig(m, 128, 1, vector_width=4, static_k=2048)
++        for m in (1, 2, 3, 4, 5, 6, 8)
++    } | {16: SkinnyGemmConfig(16, 64, 1, vector_width=4, static_k=2048)},
++    # QSA indexer Q/K projection (11x).
++    (640, 2048): {
++        m: SkinnyGemmConfig(m, 128, 1, vector_width=4, static_k=2048)
++        for m in (1, 2, 3, 4, 5, 6, 8)
++    } | {16: SkinnyGemmConfig(16, 64, 1, vector_width=4, static_k=2048)},
++    # MTP shared-expert gate_up_proj (1x).
++    (1024, 2048): {
++        m: SkinnyGemmConfig(m, 64, 1, vector_width=4, static_k=2048)
++        for m in (1, 2, 3, 4, 5, 6, 8)
++    },
++    # MTP fc_embedding / fc_hidden (2x).
++    (2048, 2048): {
++        m: SkinnyGemmConfig(m, 64, 1, vector_width=4, static_k=2048)
++        for m in (1, 2, 3, 4, 5, 6, 8)
++    },
++    # MTP self_attn qkv_proj (unfused / indexer-fused).
++    (9216, 2048): {
++        m: SkinnyGemmConfig(m, 32, 1, vector_width=4, static_k=2048)
++        for m in (1, 2, 3, 4, 5, 6, 8)
++    },
++    (9856, 2048): {
++        m: SkinnyGemmConfig(m, 32, 1, vector_width=4, static_k=2048)
++        for m in (1, 2, 3, 4, 5, 6, 8)
++    },
++    # PLE kv_proj (1x).
++    (10240, 2048): {
++        m: SkinnyGemmConfig(m, 32, 1, vector_width=4, static_k=2048)
++        for m in (1, 2, 3, 4, 5, 6, 8)
++    },
++    # MTP shared-expert down_proj (1x).
++    (2048, 512): {
++        m: SkinnyGemmConfig(m, 64, 1, vector_width=2, static_k=512)
++        for m in (1, 2, 3, 4, 5, 6, 8)
++    },
++    # MTP self_attn o_proj (1x).
++    (2048, 4096): {
++        m: SkinnyGemmConfig(m, 64, 1, vector_width=4, static_k=4096)
++        for m in (1, 2, 3, 4, 5, 6, 8)
++    },
++    # Final hyper_connection_mixer down projection (2x): beats cuBLAS 1.10-1.17x L2-cold at M=1..8.
++    (256, 8192): {
++        m: SkinnyGemmConfig(m, 256, 1, vector_width=4, static_k=8192)
++        for m in (1, 2, 3, 4, 5, 6, 8)
++    },
++    # HC up projection fallback (when hc_up_gate_mix_small_m not taken).
++    (8192, 256): {
++        m: SkinnyGemmConfig(m, 32, 1, vector_width=2, static_k=256)
++        for m in (1, 2, 3, 4)
++    },
+ }
+ 
+ 
