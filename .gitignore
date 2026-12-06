@@ -1,0 +1,7 @@
+*.whl
+__pycache__/
+*.pyc
+*.bak
+*.log
+*.orig
+*.rej
