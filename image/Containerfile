@@ -18,3 +18,10 @@ RUN python3 -m py_compile \
     /usr/local/lib/python3.14/dist-packages/vllm/models/qwen4_exp/nvidia/model.py \
     /usr/local/lib/python3.14/dist-packages/vllm/model_executor/models/config.py \
     /usr/local/lib/python3.14/dist-packages/vllm/model_executor/models/qwen3_dflash2.py
+ENV QWEN4S_TRELLIS_DENSE=1 \
+    QWEN4S_INLINE_NGRAM=1 \
+    QWEN4S_SPLIT_CTAS=96 \
+    QWEN4S_DRAFT_VOCAB_SIZE=65536 \
+    QWEN4S_HC_INT8=0 \
+    QWEN4S_AUX_TAP=attn_in_next \
+    VLLM_MARLIN_USE_ATOMIC_ADD=1
