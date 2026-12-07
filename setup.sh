@@ -3,6 +3,10 @@
 # (GB10) running Omarchy. Safe to re-run: finished steps are skipped.
 #
 #   ./setup.sh [--port N] [--bind ADDR] [--no-start] [--skip-download] [--rebuild] [--yes]
+#
+# Steps (search for "---- N."):
+#   1. sanity        2. packages     3. CDI / GPU access   4. disk space
+#   5. models        6. image + GPU  7. systemd service    8. start + bench
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

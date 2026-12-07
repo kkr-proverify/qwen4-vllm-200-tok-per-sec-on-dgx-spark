@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Docs: clearer README (table of contents, quick facts, setup earlier), agent step overview in `AGENTS.md`, layer
+  index in `DEPENDENCIES.md`, and technical vLLM/plugin notes moved to `docs/CHANGES.md`. No functional changes.
+
 ## 0.1.0
 
 First release.

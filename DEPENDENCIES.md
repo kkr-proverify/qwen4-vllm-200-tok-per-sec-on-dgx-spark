@@ -8,6 +8,13 @@ place to look.
 Every version below was read from the author's working machine on 2026-12-06. "Tested" means this exact version
 served the model at the speeds in the README. Nothing older or newer has been tried.
 
+| Layer | Pinned? | Section |
+| --- | --- | --- |
+| Hardware | n/a (must be GB10) | [1. Hardware](#1-hardware) |
+| Host software | **no** | [2. Host software](#2-host-software-not-pinned) |
+| Container image | yes (digest) | [3. Container image](#3-container-image-pinned-by-digest) |
+| Models + `hf` CLI | yes (revision / sha256 / version) | [4. Models and download tool](#4-models-and-download-tool-pinned) |
+
 ## 1. Hardware
 
 | Item | Tested | Notes |

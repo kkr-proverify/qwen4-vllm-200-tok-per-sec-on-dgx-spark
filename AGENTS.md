@@ -7,6 +7,14 @@ roughly the speeds in the README.
 `setup.sh` does all of the work. Your job is to check the machine first, get the few steps that need a password done
 by the person, run the script, watch it, and report clearly. Read `README.md` and `DEPENDENCIES.md` before you start.
 
+| Step | What you do |
+| --- | --- |
+| 1 | Check the machine against `DEPENDENCIES.md` |
+| 2 | Hand the person any missing `sudo` commands; wait |
+| 3 | Run `./setup.sh` in the background with a log |
+| 4 | Verify the service, `/v1/models`, and `scripts/bench.py` |
+| 5 | Report results (or a failure package for an issue) |
+
 ## Rules
 
 1. **Ask before anything that affects the rest of the machine.** That means stopping or disabling another service or
